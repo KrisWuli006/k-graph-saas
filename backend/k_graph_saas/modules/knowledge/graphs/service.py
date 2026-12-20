@@ -761,19 +761,26 @@ class KnowledgeGraphService:
         query = f"""
         MATCH (n:MilvusKB:`{label}`)
         WHERE {seed_scope} AND {keyword_scope}
-        WITH n LIMIT $limit
+        WITH n
+        ORDER BY coalesce(n.normalized_name, n.name, n.chunk_id, n.entity_id, ''), elementId(n)
+        LIMIT $limit
         WITH collect(n) AS seeds
         UNWIND seeds AS seed
-        OPTIONAL MATCH p = (seed)-[*1..{depth}]-(m:MilvusKB:`{label}`)
-        WHERE all(node IN nodes(p) WHERE node:MilvusKB AND node:`{label}` AND {node_scope})
-          AND all(rel IN relationships(p) WHERE
-            (type(rel) = 'MENTIONS' AND any(mention IN $entity_mentions WHERE
-                mention.id = endNode(rel).entity_id AND mention.chunk_id = rel.chunk_id
-                AND startNode(rel).chunk_id = rel.chunk_id))
-            OR (type(rel) = 'RELATION' AND any(mention IN $triple_mentions WHERE
-                mention.id = rel.triple_id AND mention.chunk_id = rel.chunk_id)))
-        WITH seeds, p LIMIT $path_limit
-        WITH seeds, collect(p) AS paths
+        CALL (seed) {{
+            OPTIONAL MATCH p = (seed)-[*1..{depth}]-(m:MilvusKB:`{label}`)
+            WHERE all(node IN nodes(p) WHERE node:MilvusKB AND node:`{label}` AND {node_scope})
+              AND all(rel IN relationships(p) WHERE
+                (type(rel) = 'MENTIONS' AND any(mention IN $entity_mentions WHERE
+                    mention.id = endNode(rel).entity_id AND mention.chunk_id = rel.chunk_id
+                    AND startNode(rel).chunk_id = rel.chunk_id))
+                OR (type(rel) = 'RELATION' AND any(mention IN $triple_mentions WHERE
+                    mention.id = rel.triple_id AND mention.chunk_id = rel.chunk_id)))
+            RETURN p
+            ORDER BY length(p), [node IN nodes(p) | elementId(node)], [rel IN relationships(p) | elementId(rel)]
+            LIMIT $paths_per_seed
+        }}
+        WITH seeds, collect(p) AS seed_paths
+        WITH seeds, [path IN seed_paths WHERE path IS NOT NULL] AS paths
         RETURN seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS nodes,
                reduce(path_edges = [], path IN paths | path_edges + relationships(path)) AS edges
         """
@@ -782,7 +789,7 @@ class KnowledgeGraphService:
                 query,
                 keyword=keyword,
                 limit=limit,
-                path_limit=max(limit, 1) * 10,
+                paths_per_seed=10,
                 entity_ids=entity_ids,
                 chunk_ids=chunk_ids,
                 entity_mentions=entity_mentions,
@@ -807,7 +814,7 @@ class KnowledgeGraphService:
             if max_depth > 0:
                 # 多跳深度封顶 3，防止变长路径在 Neo4j 侧发散
                 max_depth = min(max_depth, 3)
-                query_params["path_limit"] = max(limit, 1) * 10
+                query_params["paths_per_seed"] = 10
             result = session.run(
                 self._build_query(label, keyword, max_depth, exclude_chunk),
                 **query_params,
@@ -829,20 +836,7 @@ class KnowledgeGraphService:
         if not entity_ids:
             return {"nodes": [], "edges": []}
         seed_entity_ids = list(dict.fromkeys(entity_ids))
-        label = safe_neo4j_label(kb_id)
-        cypher = f"""
-        MATCH (seed:Entity:MilvusKB:`{label}`)
-        WHERE seed.entity_id IN $entity_ids
-        MATCH p = (seed)-[*1..2]-(n:MilvusKB:`{label}`)
-        WITH p LIMIT $path_limit
-        WITH collect(p) AS paths
-        UNWIND paths AS node_path
-        UNWIND nodes(node_path) AS node
-        WITH paths, collect(DISTINCT node) AS graph_nodes
-        UNWIND paths AS rel_path
-        UNWIND relationships(rel_path) AS rel
-        RETURN graph_nodes AS nodes, collect(DISTINCT rel) AS edges
-        """
+        cypher = self._build_seed_subgraph_query(kb_id)
         result = await run_neo4j_query_io(
             self._query_seed_subgraph_sync,
             kb_id,
@@ -851,6 +845,30 @@ class KnowledgeGraphService:
             max_nodes,
         )
         return await self._filter_visible_subgraph(kb_id, result)
+
+    @staticmethod
+    def _build_seed_subgraph_query(kb_id: str) -> str:
+        label = safe_neo4j_label(kb_id)
+        return f"""
+        MATCH (seed:Entity:MilvusKB:`{label}`)
+        WHERE seed.entity_id IN $entity_ids
+        WITH seed
+        ORDER BY seed.entity_id, elementId(seed)
+        WITH collect(seed) AS seeds
+        UNWIND seeds AS seed
+        CALL (seed) {{
+            OPTIONAL MATCH p = (seed)-[*1..2]-(n:MilvusKB:`{label}`)
+            WHERE all(node IN nodes(p) WHERE node:MilvusKB AND node:`{label}`)
+            RETURN p
+            ORDER BY length(p), [node IN nodes(p) | elementId(node)], [rel IN relationships(p) | elementId(rel)]
+            LIMIT $paths_per_seed
+        }}
+        WITH seeds, collect(p) AS seed_paths
+        WITH seeds, [path IN seed_paths WHERE path IS NOT NULL] AS paths
+        WITH seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS graph_nodes,
+             reduce(path_edges = [], path IN paths | path_edges + relationships(path)) AS graph_rels
+        RETURN graph_nodes AS nodes, graph_rels AS edges
+        """
 
     def _query_seed_subgraph_sync(
         self,
@@ -863,7 +881,7 @@ class KnowledgeGraphService:
             record = session.run(
                 cypher,
                 entity_ids=entity_ids,
-                path_limit=max(max_nodes, 1) * 4,
+                paths_per_seed=4,
             ).single()
             if not record:
                 return {"nodes": [], "edges": []}
@@ -1276,8 +1294,10 @@ class KnowledgeGraphService:
             return f"""
             MATCH (n:MilvusKB:`{label}`)
             {where}
-            RETURN n AS h, null AS r, null AS t
+            WITH n
+            ORDER BY coalesce(n.normalized_name, n.name, n.chunk_id, n.entity_id, ''), elementId(n)
             LIMIT $limit
+            RETURN n AS h, null AS r, null AS t
             """
 
         path_node_filter = f"path_node:MilvusKB AND path_node:`{label}`"
@@ -1287,15 +1307,21 @@ class KnowledgeGraphService:
         return f"""
         MATCH (n:MilvusKB:`{label}`)
         {where}
-        WITH n LIMIT $limit
+        WITH n
+        ORDER BY coalesce(n.normalized_name, n.name, n.chunk_id, n.entity_id, ''), elementId(n)
+        LIMIT $limit
         WITH collect(n) AS seeds
         UNWIND seeds AS seed
-        OPTIONAL MATCH p = (seed)-[*1..{max_depth}]-(m:MilvusKB:`{label}`)
-        WHERE all(path_node IN nodes(p) WHERE {path_node_filter})
-        WITH seeds, p
-        LIMIT $path_limit
-        WITH seeds, collect(p) AS paths
-        RETURN reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) + seeds AS nodes,
+        CALL (seed) {{
+            OPTIONAL MATCH p = (seed)-[*1..{max_depth}]-(m:MilvusKB:`{label}`)
+            WHERE all(path_node IN nodes(p) WHERE {path_node_filter})
+            RETURN p
+            ORDER BY length(p), [node IN nodes(p) | elementId(node)], [rel IN relationships(p) | elementId(rel)]
+            LIMIT $paths_per_seed
+        }}
+        WITH seeds, collect(p) AS seed_paths
+        WITH seeds, [path IN seed_paths WHERE path IS NOT NULL] AS paths
+        RETURN seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS nodes,
                reduce(path_edges = [], path IN paths | path_edges + relationships(path)) AS edges
         """
 

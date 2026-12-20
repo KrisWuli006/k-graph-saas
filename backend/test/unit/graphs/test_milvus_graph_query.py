@@ -127,7 +127,11 @@ def test_milvus_graph_service_build_query_uses_requested_depth(max_depth):
     assert f"[*1..{max_depth}]" in query
     assert "nodes(path)" in query
     assert "relationships(path)" in query
-    assert "nodes(path)) + seeds AS nodes" in query
+    assert "seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS nodes" in query
+    assert "CALL (seed)" in query
+    assert "LIMIT $paths_per_seed" in query
+    assert "WHERE path IS NOT NULL" in query
+    assert "ORDER BY coalesce(n.normalized_name" in query
 
 
 def test_milvus_graph_service_build_query_excludes_chunks_from_entire_path():
@@ -168,7 +172,37 @@ def test_milvus_graph_service_query_nodes_sync_returns_complete_multi_hop_path()
     assert [edge["id"] for edge in result["edges"]] == ["edge-a-b", "edge-b-c"]
     query, query_params = session.run.call_args
     assert "[*1..2]" in query[0]
-    assert query_params["path_limit"] == 30
+    assert query_params["paths_per_seed"] == 10
+
+
+@pytest.mark.asyncio
+async def test_milvus_graph_service_seed_subgraph_constrains_interior_nodes_and_keeps_seeds(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    query_result = MagicMock()
+    query_result.single.return_value = {
+        "nodes": [_raw_graph_node("node-a")],
+        "edges": [],
+    }
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.run.return_value = query_result
+    driver = MagicMock()
+    driver.session.return_value = session
+    service = KnowledgeGraphService(neo4j_connection=SimpleNamespace(driver=driver))
+    monkeypatch.setattr(service, "_filter_visible_subgraph", AsyncMock(side_effect=lambda _kb, result: result))
+
+    result = await service.query_seed_subgraph("kb_test", entity_ids=["entity-a"], max_nodes=10)
+
+    assert [node["id"] for node in result["nodes"]] == ["node-a"]
+    query, query_params = session.run.call_args
+    assert "CALL (seed)" in query[0]
+    assert "WITH collect(seed) AS seeds" in query[0]
+    assert "UNWIND seeds AS seed" in query[0]
+    assert "WHERE all(node IN nodes(p) WHERE node:MilvusKB AND node:`kb_test`)" in query[0]
+    assert "seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS graph_nodes" in query[0]
+    assert "WHERE path IS NOT NULL" in query[0]
+    assert query_params["paths_per_seed"] == 4
 
 
 def test_milvus_graph_service_query_nodes_sync_caps_max_depth():

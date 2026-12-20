@@ -17,10 +17,11 @@ from k_graph_saas.infrastructure.postgres.manager import pg_manager
 from k_graph_saas.modules.knowledge.repositories import research as research_repo
 from k_graph_saas.modules.knowledge.repositories import research_frames as frames_repo
 from k_graph_saas.shared.datetime import utc_isoformat, utc_now
+from k_graph_saas.shared.errors import InvalidInputError
 
 DualMode = Literal["hybrid", "local", "global"]
 
-_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[a-z0-9_]{2,}", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]{2,}", re.IGNORECASE)
 
 
 class DualRetrieveRequest(BaseModel):
@@ -80,11 +81,15 @@ def _tokenize(text: str) -> set[str]:
     lowered = text.lower().strip()
     if not lowered:
         return set()
-    tokens = set(_TOKEN_RE.findall(lowered))
-    # Preserve CJK bigrams for stronger Chinese phrase matching
-    cjk_chars = [ch for ch in lowered if "\u4e00" <= ch <= "\u9fff"]
-    for idx in range(len(cjk_chars) - 1):
-        tokens.add(cjk_chars[idx] + cjk_chars[idx + 1])
+    tokens: set[str] = set()
+    for chunk in _TOKEN_RE.findall(lowered):
+        if "\u4e00" <= chunk[0] <= "\u9fff":
+            if len(chunk) == 1:
+                tokens.add(chunk)
+            else:
+                tokens.update(chunk[idx : idx + 2] for idx in range(len(chunk) - 1))
+        else:
+            tokens.add(chunk)
     return tokens
 
 
@@ -404,9 +409,7 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
 
     insights = compute_graph_insights({"nodes": nodes, "edges": edges, "limited": bool((graph or {}).get("limited"))})
     node_map = {n["id"]: n for n in nodes}
-    pagerank = {ent["id"]: ent["pagerank"] for comm in insights["communities"] for ent in comm["top_entities"]}
-    for hub in insights["top_hubs"]:
-        pagerank.setdefault(hub["id"], hub["pagerank"])
+    pagerank = compute_pagerank(nodes, edges)
     q_tokens = _tokenize(request.query)
 
     # 1. Local layer: match entities + expand up to max_hops
@@ -448,15 +451,17 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
     frontier = set(local_set)
     visited_nodes = set(local_set)
     local_edge_map: dict[str, dict[str, Any]] = {}
+    node_limit = request.max_entities * 3
     for _ in range(request.max_hops):
         next_frontier: set[str] = set()
         for nid in frontier:
             for e in adj.get(nid, []):
+                missing = {ep for ep in (e["source_id"], e["target_id"]) if ep not in visited_nodes}
+                if len(visited_nodes) + len(missing) > node_limit:
+                    continue
+                visited_nodes.update(missing)
+                next_frontier.update(missing)
                 local_edge_map[e["id"]] = e
-                for ep in (e["source_id"], e["target_id"]):
-                    if ep not in visited_nodes and len(visited_nodes) < request.max_entities * 3:
-                        visited_nodes.add(ep)
-                        next_frontier.add(ep)
         frontier = next_frontier
         if not frontier:
             break
@@ -495,7 +500,7 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
         member_names = " ".join(e["name"] for e in comm["top_entities"])
         text = f"{comm['label']} {comm['summary']} {member_names}"
         lex_score = _match_score(request.query, q_tokens, text)
-        seed_overlap = sum(1 for eid in comm["entity_ids"] if eid in local_set)
+        seed_overlap = 0 if request.mode == "global" else sum(1 for eid in comm["entity_ids"] if eid in local_set)
         total = round(lex_score + seed_overlap * 1.2 + comm["cohesion"] * 0.5 + min(comm["size"], 20) * 0.05, 4)
         scored_comms.append((total, comm))
     scored_comms.sort(key=lambda item: (-item[0], item[1]["id"]))
@@ -742,9 +747,16 @@ async def dual_retrieve(kb_id: str, request: DualRetrieveRequest) -> dict[str, A
 async def get_evolution(
     kb_id: str, uid: str, *, baseline_frame_id: int | None = None, target_frame_id: int | None = None, include_graph: bool = False
 ) -> dict[str, Any]:
-    """目标与基线都在本库查找；时序视图可选取同次比较的图数据，避免重复取实时图。"""
+    """目标与基线都在本库查找；时序视图可选取同次比较的图数据，避免重复取实时图。
+
+    时间轴包含目标之前的最近 20 帧；显式 baseline 早于该窗口时仅额外前插 baseline，
+    不保证包含二者之间的所有中间帧。baseline 缺失返回 ResourceNotFoundError，
+    baseline 晚于 target 返回 InvalidInputError。
+    """
     async with pg_manager.get_async_session_context() as session:
         await research_repo.access(session, kb_id, uid)
+        if baseline_frame_id is not None and target_frame_id is not None and baseline_frame_id > target_frame_id:
+            raise InvalidInputError("基线快照不能晚于目标快照")
         target = await frames_repo.get(session, kb_id, target_frame_id) if target_frame_id else None
         graph = target["graph"] if target else await frames_repo.projection(session, kb_id)
         frames = await frames_repo.list_recent(session, kb_id, limit=20, through=target_frame_id)
