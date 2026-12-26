@@ -1,10 +1,10 @@
-# k-graph-saas · Knowledge Graph SaaS
+# K-Graph SaaS · Self-hosted GraphRAG for teams
 
 Maintained by [kris](https://github.com/KrisWuli006) · [中文](README.md) · Upstream baseline: [xerrors/Yuxi](https://github.com/xerrors/Yuxi) (`2e8b436`, MIT License; see [Upstream Baseline and Additions](#upstream-baseline-and-additions))
 
-k-graph-saas is a self-hosted, multi-tenant knowledge graph SaaS. It turns documents into an entity/relation graph: upload files, let an LLM extract entities and relations, index them in Neo4j plus Milvus, and query the result through vector entry points with graph expansion — with per-tenant isolation for knowledge bases, graphs and permissions.
+**Ask a question across documents, follow the relationships, and check the source for each step.** K-Graph SaaS is a multi-tenant knowledge graph platform you can deploy with Docker. It extracts entities and relationships from PDFs, Word files and web pages, then combines Neo4j graph queries with Milvus vector search for document Q&A.
 
-**Try the evidence trail in ten minutes:** [run the three-question comparison](examples/evidence-walk/README.md) or [inspect the two answers and their source lines](examples/evidence-walk/results.md). No API key required; the sample records are in Chinese.
+[Offline demo](examples/evidence-walk/README.md) · [Compare three answers](examples/evidence-walk/results.md) · [Docker quick start](#quick-start) · [Screenshots](#feature-showcase) · [MCP server](packages/dsh-plugin/README.en.md)
 
 [![License](https://img.shields.io/github/license/KrisWuli006/k-graph-saas.svg?logo=github)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](docker-compose.yml)
@@ -28,6 +28,28 @@ Open the graph directly from a readable local knowledge base card, launch **Web 
 
 </details>
 
+## Follow a three-hop evidence trail
+
+**Which customer might be affected if the upstream index stops updating?** In the [fictional incident](examples/evidence-walk/results.md), the evidence spans three records:
+
+| From | Relationship | Source |
+| --- | --- | --- |
+| Tidal Index | Feeds Estuary Sync | [Service catalog, line 4](examples/evidence-walk/sources/01-service.md?plain=1#L4) |
+| Estuary Sync | Feeds Shoreline Dashboard | [Handoff, line 3](examples/evidence-walk/sources/02-handoff.md?plain=1#L3) |
+| Shoreline Dashboard | Delivered to Egret Logistics | [Customer delivery, line 3](examples/evidence-walk/sources/03-customers.md?plain=1#L3) |
+
+Egret Logistics is a customer to check with, not a confirmed outage. A [meeting record](examples/evidence-walk/sources/04-incident.md?plain=1#L4) alone does not establish that this customer uses North Bay Inventory, so the third question remains unanswered. The source records are in Chinese.
+
+Run the comparison from the repository root with Node.js 22+. No Docker, model or API key is needed for this example.
+
+```sh
+node examples/evidence-walk/compare.mjs
+```
+
+The example compares the top three lines from TF-IDF retrieval with a path through explicit relationships. Add `--top-k 9` to retrieve all nine lines and the text baseline also finds the complete chain. This is not a benchmark of online model performance.
+
+**Try your own data:** [Create a Milvus knowledge base](docs/intro/knowledge-base.md), index your documents, then [configure the extraction model and start a graph build](docs/advanced/knowledge-base-graph.md#构建知识图谱). Uploading a file alone does not build the graph.
+
 ## What k-graph-saas Can Do
 
 k-graph-saas is built for teams that need control over their data, models, and permissions:
@@ -36,6 +58,7 @@ k-graph-saas is built for teams that need control over their data, models, and p
 - **Explore knowledge graphs, communities, and dual-level retrieval**: Extract entities and relationships into Neo4j, run 1–8 hop shortest-path analysis with source verification, inspect GraphRAG-style semantic communities, PageRank hubs, cross-community bridges, and Cognee-style 0–100 graph health scores, and run LightRAG-style Local + Global RRF dual-level graph retrieval.
 - **Monitor web research, timelines, and fact conflicts**: Create topic libraries from research questions, subscribe to public web pages on fixed schedules, inspect immutable snapshot timelines and line-by-line diffs, remove failed sources without history, and track Graphiti-style temporal graph evolution and fact mutations/conflicts across snapshots.
 - **Produce cited team reports and 3D intelligence views**: Maintain shared research memory, run three independent researchers plus an editor to export version-cited Markdown or printable HTML reports, and compare 3D entity-graph snapshots over time.
+- **Connect an MCP client**: The [stdio MCP server](packages/dsh-plugin/README.en.md) exposes 13 tools for graph queries and research.
 - **Embed inside DeepSeek Harness (`dsh`)**: Install [`@k-graph-saas/dsh-plugin`](packages/dsh-plugin/README.en.md) to expose 13 native Agent tools, an authenticated Host BFF proxy, and 2D/3D GraphRAG and intelligence UI panels directly inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Web and Desktop apps.
 - **Work with agents and files**: Reference a knowledge base, file, or Skill with `@` in chat, review tool calls, approve writes, and preview or download the resulting files from the sandbox workspace.
 - **Manage team access and quality**: Control access by user, department, and sharing scope, and evaluate RAG retrieval and answer quality (complete agent evaluation is available via the Public API; see [agent evaluation](docs/agents/agent-evaluation.md)).

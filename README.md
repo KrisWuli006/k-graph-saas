@@ -1,10 +1,10 @@
-# k-graph-saas · 知识图谱 SaaS 系统
+# K-Graph SaaS · GraphRAG 企业知识库与知识图谱
 
 维护者：[kris](https://github.com/KrisWuli006) · [English](README.en.md) · 上游基线：[xerrors/Yuxi](https://github.com/xerrors/Yuxi)（`2e8b436`，MIT License，详见[上游基线与功能差异](#上游基线与功能差异)）
 
-**上传文档 → 自动抽取实体与关系 → 生成可查询、可视化的知识图谱。** 面向团队的多租户知识图谱 SaaS：每个租户拥有独立的知识库、图谱与权限边界，支持私有化部署。
+**一个系统停了，哪些客户可能受影响？** K-Graph SaaS 把分散在 PDF、Word 和网页里的实体与关系连成知识图谱，结合 Neo4j 图查询和 Milvus 向量检索，让团队沿着每一跳核对原文。支持多租户和 Docker 私有化部署。
 
-**十分钟验一条证据链：** [运行三题检索对照](examples/evidence-walk/README.md) · [直接看两列答案，逐跳核对原文](examples/evidence-walk/results.md)。无需 API Key。
+[十分钟离线示例](examples/evidence-walk/README.md) · [查看三题对照](examples/evidence-walk/results.md) · [Docker 快速启动](#快速启动) · [图谱与工作台截图](#能力展示) · [MCP 接入](packages/dsh-plugin/README.md)
 
 [![License](https://img.shields.io/github/license/KrisWuli006/k-graph-saas.svg?logo=github)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](docker-compose.yml)
@@ -30,9 +30,25 @@
 
 ## 它解决什么问题
 
-企业文档里的知识是散落的：PDF、Word、网页、工单，彼此没有关联。传统检索只能返回"含有这个词的段落"，回答不了"谁负责哪个系统""这个故障影响哪些客户"。
+如果「潮汐索引」停止更新，值班人员该通知哪家客户？在[虚构案例](examples/evidence-walk/results.md)中，没有一份文档写全了答案。沿着数据流向，可以逐条核对三份记录：
 
-k-graph-saas 把文档块送进 LLM 做实体与关系抽取，写入 Neo4j 形成图谱，再用向量检索定位入口节点、沿图扩展召回上下文。你得到的是能追问、能回溯原文、能跟踪变化的关系网。
+| 从哪里出发 | 下一步 | 依据 |
+| --- | --- | --- |
+| 潮汐索引 | 向河口同步供数 | [服务目录，第 4 行](examples/evidence-walk/sources/01-service.md?plain=1#L4) |
+| 河口同步 | 向岸线看板供数 | [数据交接单，第 3 行](examples/evidence-walk/sources/02-handoff.md?plain=1#L3) |
+| 岸线看板 | 交付给白鹭物流 | [客户交付单，第 3 行](examples/evidence-walk/sources/03-customers.md?plain=1#L3) |
+
+**白鹭物流可能受影响，实际影响仍待确认。** 换成「北湾库存」，只有一份[参会记录](examples/evidence-walk/sources/04-incident.md?plain=1#L4)，没有客户交付关系，所以答案是「不知道」。
+
+在仓库根目录用 Node.js 22+ 运行，无需 Docker、模型或 API Key：
+
+```sh
+node examples/evidence-walk/compare.mjs
+```
+
+示例对照的是 TF-IDF 文本检索与按显式关系查找的结果。默认只取 3 行文本；加上 `--top-k 9` 取回全部正文后，文本检索也能找全证据。这不是线上模型的性能评测。
+
+**用自己的文档试一遍：** [创建 Milvus 知识库](docs/intro/knowledge-base.md)，完成文档索引，再[配置抽取模型并提交图谱构建任务](docs/advanced/knowledge-base-graph.md#构建知识图谱)。仅上传文件不会自动构图。
 
 ## 核心能力
 
@@ -46,6 +62,7 @@ k-graph-saas 把文档块送进 LLM 做实体与关系抽取，写入 Neo4j 形�
 | **全网研究与订阅监控** | 按问题自动建专题知识库、公开网页去重订阅、定时变化监测、未读变化提醒与无历史失败来源清理 |
 | **时间轴与研究团队** | 不可变网页快照时间轴、逐行版本 Diff、团队共享研究记忆、三研究员加主编带版本引用报告（Markdown / HTML 导出） |
 | **3D 图谱与情报大屏** | 3D 交互实体图谱、历史帧快照保存与增删对比，实时聚合专题变化与图谱拓扑 |
+| **MCP Server** | 通过 [标准 MCP 服务](packages/dsh-plugin/README.md) 向兼容客户端提供 13 个图谱和研究工具，使用 stdio 通信 |
 | **DeepSeek Harness 插件** | 提供 [`@k-graph-saas/dsh-plugin`](packages/dsh-plugin/README.md)，以 13 个 Host 工具 + BFF 代理 + Web/Desktop UI 面板将知识图谱、GraphRAG 洞察与情报大屏直接嵌入 [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) |
 | **私有部署** | Docker Compose 一键启动，数据、模型、密钥全部留在自有环境 |
 
