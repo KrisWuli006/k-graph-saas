@@ -51,7 +51,7 @@ async def get_graphs(current_user: User = Depends(get_admin_user)):
 async def get_subgraph(
     kb_id: str = Query(..., description="Milvus 知识库ID"),
     node_label: str = Query("*", description="节点标签或查询关键词"),
-    max_depth: int = Query(2, description="最大深度", ge=1, le=5),
+    max_depth: int = Query(2, description="最大深度", ge=1, le=3),
     max_nodes: int = Query(100, description="最大节点数", ge=1, le=1000),
     exclude_chunk: bool = Query(False, description="是否排除 Chunk 节点"),
     file_id: str | None = Query(None, min_length=1, description="限定单个文件"),

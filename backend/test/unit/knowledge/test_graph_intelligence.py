@@ -7,12 +7,16 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from k_graph_saas.modules.knowledge.services import graph_intelligence as graph_intelligence_module
 from k_graph_saas.modules.knowledge.services.graph_intelligence import (
     DualRetrieveRequest,
+    _match_score,
+    _tokenize,
     compute_dual_retrieve,
     compute_graph_insights,
     compute_pagerank,
     compute_temporal_evolution,
+    get_evolution,
 )
 
 
@@ -170,3 +174,52 @@ def test_temporal_evolution_detects_emerged_retired_and_fact_conflicts():
     assert "relation_mutation" in conflict_kinds
     assert "target_drift" in conflict_kinds
     assert len(evo["timeline"]) == 1
+
+
+def test_tokenize_keeps_cjk_boundaries_and_avoids_single_char_noise():
+    assert "青禾" in _tokenize("青禾牧场")
+    assert "青禾" not in _tokenize("青 禾")
+    assert _match_score("冷链", _tokenize("冷链"), "冷藏") == 0.0
+    assert _match_score("冷", _tokenize("冷"), "冷藏") > 0.0
+
+
+def test_dual_retrieve_does_not_emit_dangling_triples_when_node_cap_reached():
+    nodes = [
+        {"id": "s", "name": "SeedNode", "type": "SpecialMarker"},
+        *[{"id": f"n{idx}", "name": f"Node{idx}", "type": "Entity"} for idx in range(1, 8)],
+    ]
+    edges = [
+        {"id": f"e{idx}", "source_id": "s", "target_id": f"n{idx}", "type": "LINKS"}
+        for idx in range(1, 7)
+    ]
+    edges.append({"id": "e0", "source_id": "s", "target_id": "n7", "type": "LINKS"})
+
+    result = compute_dual_retrieve(
+        {"nodes": nodes, "edges": edges},
+        DualRetrieveRequest(query="SpecialMarker", mode="local", max_entities=2, max_hops=1),
+    )
+
+    triple_ids = [t["id"] for t in result["local_triples"]]
+    assert triple_ids == ["e1", "e2", "e3", "e4"]
+    assert all(t["target_id"] in {f"n{idx}" for idx in range(1, 6)} for t in result["local_triples"])
+
+
+@pytest.mark.asyncio
+async def test_get_evolution_rejects_baseline_newer_than_target(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    class _SessionContext:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(graph_intelligence_module.pg_manager, "get_async_session_context", lambda: _SessionContext())
+    monkeypatch.setattr(graph_intelligence_module.research_repo, "access", AsyncMock())
+    monkeypatch.setattr(graph_intelligence_module.frames_repo, "get", AsyncMock())
+
+    with pytest.raises(graph_intelligence_module.InvalidInputError):
+        await get_evolution("kb_test", "uid_test", baseline_frame_id=10, target_frame_id=5)
+
+    graph_intelligence_module.frames_repo.get.assert_not_awaited()

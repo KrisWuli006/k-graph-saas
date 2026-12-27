@@ -265,7 +265,7 @@
                   <a-input-number
                     v-model:value="subgraphParams.maxDepth"
                     :min="1"
-                    :max="5"
+                    :max="3"
                     :step="1"
                     style="width: 100%"
                   />
