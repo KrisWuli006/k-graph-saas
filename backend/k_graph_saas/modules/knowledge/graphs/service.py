@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import deque
 from typing import Any
 
 from k_graph_saas.infrastructure.filesystem import await_io
@@ -29,6 +30,7 @@ from k_graph_saas.modules.knowledge.graphs.graph_utils import (
     cypher_merge_chunk,
     cypher_merge_entity_mention,
     cypher_merge_relation,
+    cypher_subgraph_queries,
     normalize_entity_name,
 )
 from k_graph_saas.modules.knowledge.graphs.milvus_graph_vector_store import MilvusGraphVectorStore
@@ -687,26 +689,16 @@ class KnowledgeGraphService:
         if not effective_kb_id:
             return {"nodes": [], "edges": []}
 
-        label = safe_neo4j_label(effective_kb_id)
         if file_id is not None:
             # 同一事务持有投影锁与文件行锁，直到图读取完成。
             async with self.graph_repo.file_graph_snapshot(effective_kb_id, file_id) as snapshot:
                 if snapshot is None:
                     raise ResourceNotFoundError("文件不存在")
-                entity_mentions, triple_mentions, chunk_ids = snapshot
+                entity_mentions, _, chunk_ids = snapshot
                 if not entity_mentions and (exclude_chunk or not chunk_ids):
                     return {"nodes": [], "edges": []}
                 result = await run_neo4j_query_io(
-                    self._query_file_nodes_sync,
-                    effective_kb_id,
-                    label,
-                    keyword,
-                    max_nodes,
-                    max_depth,
-                    exclude_chunk,
-                    entity_mentions,
-                    triple_mentions,
-                    chunk_ids,
+                    self._query_nodes_sync, effective_kb_id, keyword, max_nodes, max(max_depth, 1), exclude_chunk, snapshot
                 )
                 mention_pairs = {(m["id"], m["chunk_id"]) for m in entity_mentions}
                 for node in result["nodes"]:
@@ -719,105 +711,8 @@ class KnowledgeGraphService:
                         node["normalized"]["name"] = node["name"]
                 return result
 
-        limit = max_nodes
-        result = await run_neo4j_query_io(
-            self._query_nodes_sync,
-            effective_kb_id,
-            label,
-            keyword,
-            limit,
-            max_depth,
-            exclude_chunk,
-        )
+        result = await run_neo4j_query_io(self._query_nodes_sync, effective_kb_id, keyword, max_nodes, max_depth, exclude_chunk)
         return await self._filter_visible_subgraph(effective_kb_id, result)
-
-    def _query_file_nodes_sync(
-        self,
-        kb_id: str,
-        label: str,
-        keyword: str,
-        limit: int,
-        max_depth: int,
-        exclude_chunk: bool,
-        entity_mentions: list[dict[str, str]],
-        triple_mentions: list[dict[str, str]],
-        chunk_ids: list[str],
-    ) -> dict[str, Any]:
-        """先按 PG 来源约束 Neo4j 路径，再限制结果数量。"""
-        entity_ids = list({m["id"] for m in entity_mentions})
-        node_scope = "(node.entity_id IN $entity_ids OR node.chunk_id IN $chunk_ids)"
-        if exclude_chunk:
-            node_scope = "node.entity_id IN $entity_ids"
-        seed_scope = node_scope.replace("node.", "n.")
-        keyword_scope = "true"
-        if keyword and keyword != "*":
-            keyword_scope = """(
-                toLower(CASE WHEN n.entity_id IS NOT NULL AND NOT any(mention IN $entity_mentions WHERE
-                    mention.id = n.entity_id AND mention.chunk_id = n.source_chunk_id)
-                    THEN coalesce(n.normalized_name, '') ELSE coalesce(n.name, '') END) CONTAINS toLower($keyword)
-                OR toLower(coalesce(n.content_preview, '')) CONTAINS toLower($keyword)
-                OR toLower(coalesce(n.chunk_id, '')) CONTAINS toLower($keyword))"""
-        depth = min(max(max_depth, 1), 3)
-        query = f"""
-        MATCH (n:MilvusKB:`{label}`)
-        WHERE {seed_scope} AND {keyword_scope}
-        WITH n LIMIT $limit
-        WITH collect(n) AS seeds
-        UNWIND seeds AS seed
-        OPTIONAL MATCH p = (seed)-[*1..{depth}]-(m:MilvusKB:`{label}`)
-        WHERE all(node IN nodes(p) WHERE node:MilvusKB AND node:`{label}` AND {node_scope})
-          AND all(rel IN relationships(p) WHERE
-            (type(rel) = 'MENTIONS' AND any(mention IN $entity_mentions WHERE
-                mention.id = endNode(rel).entity_id AND mention.chunk_id = rel.chunk_id
-                AND startNode(rel).chunk_id = rel.chunk_id))
-            OR (type(rel) = 'RELATION' AND any(mention IN $triple_mentions WHERE
-                mention.id = rel.triple_id AND mention.chunk_id = rel.chunk_id)))
-        WITH seeds, p LIMIT $path_limit
-        WITH seeds, collect(p) AS paths
-        RETURN seeds + reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) AS nodes,
-               reduce(path_edges = [], path IN paths | path_edges + relationships(path)) AS edges
-        """
-        with self.driver.session() as session:
-            record = session.run(
-                query,
-                keyword=keyword,
-                limit=limit,
-                path_limit=max(limit, 1) * 10,
-                entity_ids=entity_ids,
-                chunk_ids=chunk_ids,
-                entity_mentions=entity_mentions,
-                triple_mentions=triple_mentions,
-            ).single()
-            return self._process_subgraph_record(record, limit, kb_id) if record else {"nodes": [], "edges": []}
-
-    def _query_nodes_sync(
-        self,
-        kb_id: str,
-        label: str,
-        keyword: str,
-        limit: int,
-        max_depth: int,
-        exclude_chunk: bool,
-    ) -> dict[str, Any]:
-        with self.driver.session() as session:
-            query_params: dict[str, Any] = {
-                "keyword": keyword,
-                "limit": limit,
-            }
-            if max_depth > 0:
-                # 多跳深度封顶 3，防止变长路径在 Neo4j 侧发散
-                max_depth = min(max_depth, 3)
-                query_params["path_limit"] = max(limit, 1) * 10
-            result = session.run(
-                self._build_query(label, keyword, max_depth, exclude_chunk),
-                **query_params,
-            )
-            if max_depth <= 0:
-                return self._process_query_result(result, limit, kb_id, exclude_chunk)
-            record = result.single()
-            if not record:
-                return {"nodes": [], "edges": []}
-            return self._process_subgraph_record(record, limit, kb_id)
 
     async def query_seed_subgraph(
         self,
@@ -825,49 +720,115 @@ class KnowledgeGraphService:
         *,
         entity_ids: list[str],
         max_nodes: int,
+        max_seeds: int | None = None,
     ) -> dict[str, Any]:
+        """PPR 的起点只取指定实体，保留无邻居的命中。"""
         if not entity_ids:
             return {"nodes": [], "edges": []}
-        seed_entity_ids = list(dict.fromkeys(entity_ids))
-        label = safe_neo4j_label(kb_id)
-        cypher = f"""
-        MATCH (seed:Entity:MilvusKB:`{label}`)
-        WHERE seed.entity_id IN $entity_ids
-        MATCH p = (seed)-[*1..2]-(n:MilvusKB:`{label}`)
-        WITH p LIMIT $path_limit
-        WITH collect(p) AS paths
-        UNWIND paths AS node_path
-        UNWIND nodes(node_path) AS node
-        WITH paths, collect(DISTINCT node) AS graph_nodes
-        UNWIND paths AS rel_path
-        UNWIND relationships(rel_path) AS rel
-        RETURN graph_nodes AS nodes, collect(DISTINCT rel) AS edges
-        """
         result = await run_neo4j_query_io(
-            self._query_seed_subgraph_sync,
-            kb_id,
-            cypher,
-            seed_entity_ids,
-            max_nodes,
+            self._query_nodes_sync, kb_id, "", max_nodes, 2, False, entity_ids=list(dict.fromkeys(entity_ids)), max_seeds=max_seeds
         )
         return await self._filter_visible_subgraph(kb_id, result)
 
-    def _query_seed_subgraph_sync(
+    def _query_nodes_sync(
         self,
         kb_id: str,
-        cypher: str,
-        entity_ids: list[str],
-        max_nodes: int,
+        keyword: str,
+        limit: int,
+        max_depth: int,
+        exclude_chunk: bool,
+        file_snapshot: tuple[list[dict[str, str]], list[dict[str, str]], list[str]] | None = None,
+        *,
+        entity_ids: list[str] | None = None,
+        max_seeds: int | None = None,
     ) -> dict[str, Any]:
-        with self.driver.session() as session:
-            record = session.run(
-                cypher,
-                entity_ids=entity_ids,
-                path_limit=max(max_nodes, 1) * 4,
-            ).single()
-            if not record:
-                return {"nodes": [], "edges": []}
-            return self._process_subgraph_record(record, max_nodes, kb_id)
+        """在同一个 Neo4j 事务内先保留命中，再按层批量读取相邻节点。"""
+        if limit <= 0:
+            return {"nodes": [], "edges": []}
+        seeds, neighbors = cypher_subgraph_queries(
+            safe_neo4j_label(kb_id),
+            by_entity=entity_ids is not None,
+            file_scoped=file_snapshot is not None,
+            exclude_chunk=exclude_chunk,
+            has_keyword=bool(keyword and keyword != "*"),
+        )
+        scope = {}
+        if file_snapshot is not None:
+            entity_mentions, triple_mentions, chunk_ids = file_snapshot
+            scope = {
+                "entity_ids": list({m["id"] for m in entity_mentions}),
+                "chunk_ids": chunk_ids,
+                "entity_mentions": entity_mentions,
+                "triple_mentions": triple_mentions,
+            }
+
+        seed_params = {"keyword": keyword}
+        if entity_ids is not None:
+            seed_params = {"entity_ids": entity_ids, "seed_rank": {eid: rank for rank, eid in enumerate(entity_ids)}}
+        seed_limit = limit if max_seeds is None else min(limit, max_seeds)
+        with self.driver.session(default_access_mode="READ") as session, session.begin_transaction() as tx:
+            rows = tx.run(seeds, limit=seed_limit, **seed_params, **scope)
+            matches = {row["n"].element_id: row["n"] for row in rows}
+            # 默认画布没有显式匹配，优先展示相连的实体，而不是填满一页按名称排序的孤点。
+            overview = entity_ids is None and keyword in ("", "*") and max_depth > 0
+            nodes = {} if overview else matches.copy()
+            frontier = list(matches)
+            tree_edges = {}
+            other_edges = {}
+            for _ in range(min(max_depth, 3)):
+                if not frontier:
+                    break
+                # 每层最多取 4 × 节点上限条候选边。名额已满时仍要查出命中之间的关系。
+                rows = tx.run(
+                    neighbors,
+                    frontier=frontier,
+                    per_start=4 * limit // len(frontier),
+                    kept=list(nodes) if len(nodes) == limit else None,
+                    **scope,
+                )
+                groups = {row["origin"]: row["neighbors"] for row in rows}
+                frontier = self._expand_layer(frontier, groups, matches, limit, nodes, tree_edges, other_edges)
+
+            if overview:
+                for nid, node in matches.items():
+                    if len(nodes) == limit:
+                        break
+                    nodes.setdefault(nid, node)
+
+        # 截边时优先留下每个新增节点的来路。
+        edges = list(tree_edges.values()) + list(other_edges.values())
+        return {
+            "nodes": [self._normalize_node(n, kb_id) for n in nodes.values()],
+            "edges": [self._normalize_edge(e) for e in edges[: limit * 2]],
+        }
+
+    @staticmethod
+    def _expand_layer(frontier, groups, matches, limit, nodes, tree_edges, other_edges) -> list[str]:
+        """按起点轮流增加邻居。回访旧节点只记边，不占用本轮新增名额。"""
+        pending = deque((origin, iter(groups[origin])) for origin in frontier if origin in groups)
+        next_layer = []
+        while pending:
+            origin, neighbors = pending.popleft()
+            for node, edge in neighbors:
+                nid = node.element_id
+                # 概览里起点也可能尚未入选，剩余空间必须装得下整条关系。
+                missing = int(origin not in nodes) + int(nid != origin and nid not in nodes)
+                if len(nodes) + missing > limit:
+                    continue
+                if not missing:
+                    if edge.element_id not in tree_edges and len(other_edges) < limit * 2:
+                        other_edges[edge.element_id] = edge
+                    continue
+                if origin not in nodes:
+                    nodes[origin] = matches[origin]
+                if nid not in nodes:
+                    nodes[nid] = node
+                    if nid not in matches:
+                        next_layer.append(nid)
+                tree_edges[edge.element_id] = edge
+                pending.append((origin, neighbors))
+                break
+        return next_layer
 
     async def query_and_rank_chunks_by_ppr(
         self,
@@ -880,10 +841,13 @@ class KnowledgeGraphService:
     ) -> list[tuple[str, float]]:
         if not seed_weights:
             return []
+        # PPR 只为分块打分，起点过多时按权重选择，并给来源分块留出名额。
+        ranked_seeds = sorted(seed_weights, key=lambda eid: (-seed_weights[eid], eid))
         subgraph = await self.query_seed_subgraph(
             kb_id,
-            entity_ids=list(seed_weights.keys()),
+            entity_ids=ranked_seeds,
             max_nodes=max_nodes,
+            max_seeds=max(1, max_nodes // 2),
         )
         return self.rank_chunks_by_ppr(subgraph, seed_weights, top_k=top_k, damping=damping)
 
@@ -1255,112 +1219,6 @@ class KnowledgeGraphService:
             if (e["source_id"] in node_ids and e["target_id"] in node_ids and e["properties"].get("chunk_id") in visible_chunks)
         ]
         return {"nodes": nodes, "edges": edges}
-
-    @staticmethod
-    def _build_where(exclude_chunk: bool, keyword: str) -> str:
-        clauses = []
-        if exclude_chunk:
-            clauses.append("NOT n:Chunk")
-        if keyword and keyword != "*":
-            clauses.append(
-                "(toLower(coalesce(n.name, '')) CONTAINS toLower($keyword)"
-                " OR toLower(coalesce(n.content_preview, '')) CONTAINS toLower($keyword)"
-                " OR toLower(coalesce(n.chunk_id, '')) CONTAINS toLower($keyword))"
-            )
-        return "WHERE " + " AND ".join(clauses) if clauses else ""
-
-    def _build_query(self, label: str, keyword: str, max_depth: int, exclude_chunk: bool = False) -> str:
-        where = self._build_where(exclude_chunk, keyword)
-
-        if max_depth <= 0:
-            return f"""
-            MATCH (n:MilvusKB:`{label}`)
-            {where}
-            RETURN n AS h, null AS r, null AS t
-            LIMIT $limit
-            """
-
-        path_node_filter = f"path_node:MilvusKB AND path_node:`{label}`"
-        if exclude_chunk:
-            path_node_filter += " AND NOT path_node:Chunk"
-
-        return f"""
-        MATCH (n:MilvusKB:`{label}`)
-        {where}
-        WITH n LIMIT $limit
-        WITH collect(n) AS seeds
-        UNWIND seeds AS seed
-        OPTIONAL MATCH p = (seed)-[*1..{max_depth}]-(m:MilvusKB:`{label}`)
-        WHERE all(path_node IN nodes(p) WHERE {path_node_filter})
-        WITH seeds, p
-        LIMIT $path_limit
-        WITH seeds, collect(p) AS paths
-        RETURN reduce(path_nodes = [], path IN paths | path_nodes + nodes(path)) + seeds AS nodes,
-               reduce(path_edges = [], path IN paths | path_edges + relationships(path)) AS edges
-        """
-
-    def _process_query_result(self, result, limit: int, kb_id: str, exclude_chunk: bool = False) -> dict[str, Any]:
-        nodes = []
-        edges = []
-        node_ids = set()
-        edge_ids = set()
-
-        for record in result:
-            for key in ("h", "t"):
-                raw_node = record.get(key)
-                if raw_node is None:
-                    continue
-                node = self._normalize_node(raw_node, kb_id)
-                if not node or node["id"] in node_ids:
-                    continue
-                if exclude_chunk and node.get("type") == "Chunk":
-                    continue
-                nodes.append(node)
-                node_ids.add(node["id"])
-            raw_edge = record.get("r")
-            if raw_edge is not None:
-                edge = self._normalize_edge(raw_edge)
-                if edge and edge["id"] not in edge_ids:
-                    edges.append(edge)
-                    edge_ids.add(edge["id"])
-            if len(nodes) >= limit:
-                break
-
-        return self._finalize_subgraph_result(nodes, edges, limit)
-
-    def _process_subgraph_record(self, record: Any, limit: int, kb_id: str) -> dict[str, Any]:
-        nodes = []
-        edges = []
-        node_ids = set()
-        edge_ids = set()
-
-        for raw_node in record.get("nodes") or []:
-            node = self._normalize_node(raw_node, kb_id)
-            if not node or node["id"] in node_ids:
-                continue
-            nodes.append(node)
-            node_ids.add(node["id"])
-            if len(nodes) >= limit:
-                break
-
-        for raw_edge in record.get("edges") or []:
-            edge = self._normalize_edge(raw_edge)
-            if not edge or edge["id"] in edge_ids:
-                continue
-            if edge["source_id"] not in node_ids or edge["target_id"] not in node_ids:
-                continue
-            edges.append(edge)
-            edge_ids.add(edge["id"])
-
-        return self._finalize_subgraph_result(nodes, edges, limit)
-
-    @staticmethod
-    def _finalize_subgraph_result(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], limit: int) -> dict[str, Any]:
-        limit = max(0, limit)
-        final_nodes = nodes[:limit]
-        node_ids = {node["id"] for node in final_nodes}
-        final_edges = [edge for edge in edges if edge.get("source_id") in node_ids and edge.get("target_id") in node_ids]
-        return {"nodes": final_nodes, "edges": final_edges[: limit * 2]}
 
     def _normalize_node(self, raw_node: Any, kb_id: str | None = None) -> dict[str, Any]:
         if hasattr(raw_node, "element_id"):

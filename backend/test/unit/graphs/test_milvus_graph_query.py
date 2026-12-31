@@ -11,24 +11,6 @@ from k_graph_saas.modules.knowledge.graphs.service import KnowledgeGraphService
 pytestmark = pytest.mark.usefixtures("milvus_graph_projection_lock")
 
 
-def _raw_graph_node(node_id: str, *, labels: list[str] | None = None, name: str | None = None) -> dict:
-    return {
-        "id": node_id,
-        "labels": labels or ["MilvusKB", "Entity"],
-        "properties": {"name": name or node_id, "kb_id": "kb_test"},
-    }
-
-
-def _raw_graph_edge(edge_id: str, source_id: str, target_id: str) -> dict:
-    return {
-        "id": edge_id,
-        "type": "RELATED_TO",
-        "source_id": source_id,
-        "target_id": target_id,
-        "properties": {},
-    }
-
-
 def test_milvus_graph_service_delete_file_graph_uses_scoped_streaming_queries():
     tx = MagicMock()
     session = MagicMock()
@@ -53,145 +35,99 @@ def test_milvus_graph_service_delete_file_graph_uses_scoped_streaming_queries():
     assert all(call.kwargs["chunk_ids"] == ["chunk_1"] for call in tx.run.call_args_list)
 
 
-@pytest.mark.parametrize(
-    ("payload", "limit", "exclude_chunk", "expected_node_ids", "expected_edge_ids"),
-    [
-        (
-            [
-                {
-                    "h": _raw_graph_node("node-a"),
-                    "t": _raw_graph_node("node-b"),
-                    "r": _raw_graph_edge("edge-a-b", "node-a", "node-b"),
-                }
-            ],
-            2,
-            False,
-            ["node-a", "node-b"],
-            ["edge-a-b"],
-        ),
-        (
-            [
-                {
-                    "h": _raw_graph_node("node-a"),
-                    "t": _raw_graph_node("node-b"),
-                    "r": _raw_graph_edge("edge-a-b", "node-a", "node-b"),
-                }
-            ],
-            1,
-            False,
-            ["node-a"],
-            [],
-        ),
-        (
-            [
-                {
-                    "h": _raw_graph_node("entity-a"),
-                    "t": _raw_graph_node("chunk-a", labels=["MilvusKB", "Chunk"]),
-                    "r": _raw_graph_edge("edge-entity-chunk", "entity-a", "chunk-a"),
-                }
-            ],
-            2,
-            True,
-            ["entity-a"],
-            [],
-        ),
-        (
-            [
-                {
-                    "h": _raw_graph_node("node-a"),
-                    "t": _raw_graph_node("node-b"),
-                    "r": _raw_graph_edge("edge-a-b", "node-a", "node-b"),
-                }
-            ],
-            -1,
-            False,
-            [],
-            [],
-        ),
-    ],
-)
-def test_milvus_graph_service_process_query_result(payload, limit, exclude_chunk, expected_node_ids, expected_edge_ids):
-    service = KnowledgeGraphService()
-    result = service._process_query_result(payload, limit=limit, kb_id="kb_test", exclude_chunk=exclude_chunk)
-
-    assert [node["id"] for node in result["nodes"]] == expected_node_ids
-    assert [edge["id"] for edge in result["edges"]] == expected_edge_ids
+def _node(nid):
+    """模拟 Neo4j 驱动返回的节点。"""
+    return SimpleNamespace(element_id=nid, labels=["Entity"], items=lambda: {"name": nid}.items())
 
 
-@pytest.mark.parametrize("max_depth", [1, 2, 3])
-def test_milvus_graph_service_build_query_uses_requested_depth(max_depth):
-    service = KnowledgeGraphService()
-
-    query = service._build_query("kb_test", "entity", max_depth=max_depth)
-
-    assert f"[*1..{max_depth}]" in query
-    assert "nodes(path)" in query
-    assert "relationships(path)" in query
-    assert "nodes(path)) + seeds AS nodes" in query
+def _edge(source, target, key):
+    """模拟有方向和稳定 ID 的关系。"""
+    return SimpleNamespace(element_id=key, type="RELATION", start_node=source, end_node=target, items=lambda: {}.items())
 
 
-def test_milvus_graph_service_build_query_excludes_chunks_from_entire_path():
-    service = KnowledgeGraphService()
+def _graph_service(*responses):
+    """按查询顺序提供事务行，结果由实际服务裁剪和归一化。"""
+    driver = MagicMock()
+    tx = driver.session.return_value.__enter__.return_value.begin_transaction.return_value.__enter__.return_value
+    tx.run.side_effect = responses
+    return KnowledgeGraphService(neo4j_connection=SimpleNamespace(driver=driver))
 
-    query = service._build_query("kb_test", "entity", max_depth=3, exclude_chunk=True)
 
-    assert "NOT n:Chunk" in query
-    assert "NOT path_node:Chunk" in query
-
-
-def test_milvus_graph_service_query_nodes_sync_returns_complete_multi_hop_path():
-    query_result = MagicMock()
-    query_result.single.return_value = {
-        "nodes": [_raw_graph_node("node-a"), _raw_graph_node("node-b"), _raw_graph_node("node-c")],
-        "edges": [
-            _raw_graph_edge("edge-a-b", "node-a", "node-b"),
-            _raw_graph_edge("edge-b-c", "node-b", "node-c"),
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [-1, 0, 1, 2, 3, 4])
+async def test_graph_budget_keeps_matches_then_rotates_neighbors(limit):
+    """数据库返回顺序不决定起点优先级；截断不能保留没有端点的边。"""
+    a, b, x, y, z = map(_node, "abxyz")
+    service = _graph_service(
+        [{"n": a}, {"n": b}][:limit],
+        [
+            {"origin": "b", "neighbors": [(y, _edge(y, b, "yb"))]},
+            {"origin": "a", "neighbors": [(x, _edge(a, x, "ax")), (z, _edge(a, z, "az"))]},
         ],
-    }
-    session = MagicMock()
-    session.__enter__.return_value = session
-    session.run.return_value = query_result
-    driver = MagicMock()
-    driver.session.return_value = session
-    service = KnowledgeGraphService(neo4j_connection=SimpleNamespace(driver=driver))
-
-    result = service._query_nodes_sync(
-        "kb_test",
-        "kb_test",
-        "node-a",
-        limit=3,
-        max_depth=2,
-        exclude_chunk=False,
     )
-
-    assert [node["id"] for node in result["nodes"]] == ["node-a", "node-b", "node-c"]
-    assert [edge["id"] for edge in result["edges"]] == ["edge-a-b", "edge-b-c"]
-    query, query_params = session.run.call_args
-    assert "[*1..2]" in query[0]
-    assert query_params["path_limit"] == 30
+    result = await service.query_nodes("kb_test", keyword="match", max_nodes=limit, max_depth=1)
+    assert [n["id"] for n in result["nodes"]] == list("abxy")[: max(0, limit)]
+    assert [e["id"] for e in result["edges"]] == ["ax", "yb"][: max(0, limit - 2)]
 
 
-def test_milvus_graph_service_query_nodes_sync_caps_max_depth():
-    query_result = MagicMock()
-    query_result.single.return_value = None
-    session = MagicMock()
-    session.__enter__.return_value = session
-    session.run.return_value = query_result
-    driver = MagicMock()
-    driver.session.return_value = session
-    service = KnowledgeGraphService(neo4j_connection=SimpleNamespace(driver=driver))
-
-    service._query_nodes_sync(
-        "kb_test",
-        "kb_test",
-        "node-a",
-        limit=3,
-        max_depth=100,
-        exclude_chunk=False,
+@pytest.mark.asyncio
+async def test_edge_between_matches_does_not_use_the_neighbors_turn():
+    """第二个起点回访第一个命中时仍能在本轮添加自己的邻居。"""
+    a, b, x, y, z = map(_node, "abxyz")
+    ab = _edge(a, b, "ab")
+    service = _graph_service(
+        [{"n": a}, {"n": b}],
+        [
+            {"origin": "a", "neighbors": [(x, _edge(a, x, "ax")), (y, _edge(a, y, "ay")), (b, ab)]},
+            {"origin": "b", "neighbors": [(a, ab), (z, _edge(b, z, "bz"))]},
+        ],
     )
+    result = await service.query_nodes("kb_test", keyword="match", max_nodes=4)
+    assert [n["id"] for n in result["nodes"]] == list("abxz")
+    assert {e["id"] for e in result["edges"]} == {"ab", "ax", "bz"}
 
-    query, _ = session.run.call_args
-    assert "[*1..3]" in query[0]
+
+@pytest.mark.asyncio
+async def test_overview_skips_a_pair_if_only_one_slot_remains():
+    """剩一个位置时，选择现有节点的邻居，不要添加一对新端点的一半。"""
+    a, b, x, y, z = map(_node, "abxyz")
+    service = _graph_service(
+        [{"n": a}, {"n": b}, {"n": x}],
+        [
+            {"origin": "a", "neighbors": [(x, _edge(a, x, "ax")), (y, _edge(a, y, "ay"))]},
+            {"origin": "b", "neighbors": [(z, _edge(b, z, "bz"))]},
+        ],
+    )
+    result = await service.query_nodes("kb_test", keyword="*", max_nodes=3)
+    assert [n["id"] for n in result["nodes"]] == list("axy")
+    assert {e["id"] for e in result["edges"]} == {"ax", "ay"}
+
+
+@pytest.mark.asyncio
+async def test_graph_depth_cap_keeps_a_path_and_deduplicates_reverse_visits():
+    """三跳以内保留路径和原始方向；回访同一关系不产生重复边。"""
+    a, b, c, d = map(_node, "abcd")
+    ab = _edge(a, b, "ab")
+    service = _graph_service(
+        [{"n": a}],
+        [{"origin": "a", "neighbors": [(b, ab)]}],
+        [{"origin": "b", "neighbors": [(a, ab), (c, _edge(b, c, "bc"))]}],
+        [{"origin": "c", "neighbors": [(d, _edge(c, d, "cd"))]}],
+    )
+    result = await service.query_nodes("kb_test", keyword="a", max_nodes=5, max_depth=100)
+    assert [n["id"] for n in result["nodes"]] == list("abcd")
+    assert [e["id"] for e in result["edges"]] == ["ab", "bc", "cd"]
+
+
+@pytest.mark.asyncio
+async def test_excess_parallel_edges_do_not_hide_new_nodes():
+    """旧节点间有大量平行边时，截边仍保留新节点的来源。"""
+    a, b, c = map(_node, "abc")
+    pairs = [(b, _edge(a, b, str(i))) for i in range(8)]
+    service = _graph_service([{"n": a}], [{"origin": "a", "neighbors": [*pairs, (c, _edge(a, c, "ac"))]}])
+    result = await service.query_nodes("kb_test", keyword="a", max_nodes=3)
+    assert len(result["edges"]) == 6
+    assert {edge["target_id"] for edge in result["edges"]} == {"b", "c"}
 
 
 @pytest.mark.asyncio

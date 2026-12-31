@@ -123,3 +123,56 @@ def cypher_merge_relation(kb_label: str) -> str:
         r.file_id = $file_id,
         r.extractor_type = $extractor_type
     """
+
+
+def cypher_subgraph_queries(
+    kb_label: str, *, by_entity: bool, file_scoped: bool, exclude_chunk: bool, has_keyword: bool
+) -> tuple[str, str]:
+    """生成起点与单层邻接查询；同一节点范围同时约束命中和每一跳。"""
+    node_scope = "NOT n:Chunk" if exclude_chunk else "true"
+    name = "n.name"
+    edge_scope = "true"
+    if file_scoped:
+        node_scope = "n.entity_id IN $entity_ids" if exclude_chunk else "(n.entity_id IN $entity_ids OR n.chunk_id IN $chunk_ids)"
+        name = """CASE WHEN n.entity_id IS NOT NULL AND NOT any(mention IN $entity_mentions WHERE
+                    mention.id = n.entity_id AND mention.chunk_id = n.source_chunk_id)
+                    THEN n.normalized_name ELSE n.name END"""
+        edge_scope = """(
+            (type(rel) = 'MENTIONS' AND any(mention IN $entity_mentions WHERE
+                mention.id = endNode(rel).entity_id AND mention.chunk_id = rel.chunk_id
+                AND startNode(rel).chunk_id = rel.chunk_id))
+            OR (type(rel) = 'RELATION' AND any(mention IN $triple_mentions WHERE
+                mention.id = rel.triple_id AND mention.chunk_id = rel.chunk_id)))"""
+
+    match = "true"
+    if by_entity:
+        match = "n:Entity AND n.entity_id IN $entity_ids"
+    elif has_keyword:
+        match = f"""(
+            toLower(coalesce({name}, '')) CONTAINS toLower($keyword)
+            OR toLower(coalesce(n.content_preview, '')) CONTAINS toLower($keyword)
+            OR toLower(coalesce(n.chunk_id, '')) CONTAINS toLower($keyword))"""
+
+    order = "coalesce(n.normalized_name, n.name, n.chunk_id, ''), n.entity_id, elementId(n)"
+    seed_order = "$seed_rank[n.entity_id], elementId(n)" if by_entity else order
+    seeds = f"""
+        MATCH (n:MilvusKB:`{kb_label}`)
+        WHERE {node_scope} AND {match}
+        RETURN n ORDER BY {seed_order} LIMIT $limit
+    """
+    if by_entity:
+        order = f"n:Chunk DESC, {order}"
+    neighbors = f"""
+        UNWIND $frontier AS origin
+        MATCH (start:MilvusKB:`{kb_label}`) WHERE elementId(start) = origin
+        CALL (start) {{
+            MATCH (start)-[rel]-(n:MilvusKB:`{kb_label}`)
+            WHERE {node_scope} AND {edge_scope}
+              AND ($kept IS NULL OR elementId(n) IN $kept)
+            WITH n, rel ORDER BY {order}, rel.chunk_id, elementId(rel)
+            LIMIT $per_start
+            RETURN collect([n, rel]) AS neighbors
+        }}
+        RETURN origin, neighbors
+    """
+    return seeds, neighbors
