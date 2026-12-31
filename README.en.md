@@ -4,7 +4,7 @@ Maintained by [kris](https://github.com/KrisWuli006) · [中文](README.md) · U
 
 **Ask a question across documents, follow the relationships, and check the source for each step.** K-Graph SaaS is a multi-tenant knowledge graph platform you can deploy with Docker. It extracts entities and relationships from PDFs, Word files and web pages, then combines Neo4j graph queries with Milvus vector search for document Q&A.
 
-[Offline demo](examples/evidence-walk/README.md) · [Compare three answers](examples/evidence-walk/results.md) · [Docker quick start](#quick-start) · [Screenshots](#feature-showcase) · [MCP server](packages/dsh-plugin/README.en.md)
+[Documentation](https://kriswuli006.github.io/k-graph-saas/) · [Offline demo](examples/evidence-walk/README.md) · [Compare three answers](examples/evidence-walk/results.md) · [Docker quick start](#quick-start) · [Screenshots](#feature-showcase) · [MCP server](packages/dsh-plugin/README.en.md)
 
 [![License](https://img.shields.io/github/license/KrisWuli006/k-graph-saas.svg?logo=github)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](docker-compose.yml)

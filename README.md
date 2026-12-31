@@ -4,7 +4,7 @@
 
 **一个系统停了，哪些客户可能受影响？** K-Graph SaaS 把分散在 PDF、Word 和网页里的实体与关系连成知识图谱，结合 Neo4j 图查询和 Milvus 向量检索，让团队沿着每一跳核对原文。支持多租户和 Docker 私有化部署。
 
-[十分钟离线示例](examples/evidence-walk/README.md) · [查看三题对照](examples/evidence-walk/results.md) · [Docker 快速启动](#快速启动) · [图谱与工作台截图](#能力展示) · [MCP 接入](packages/dsh-plugin/README.md)
+[在线文档](https://kriswuli006.github.io/k-graph-saas/) · [十分钟离线示例](examples/evidence-walk/README.md) · [查看三题对照](examples/evidence-walk/results.md) · [Docker 快速启动](#快速启动) · [图谱与工作台截图](#能力展示) · [MCP 接入](packages/dsh-plugin/README.md)
 
 [![License](https://img.shields.io/github/license/KrisWuli006/k-graph-saas.svg?logo=github)](LICENSE)
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=ffffff)](docker-compose.yml)

@@ -70,6 +70,14 @@ npx @deepseek-ai/dsh web
 
 本包同时构建并导出零外部运行时依赖的标准 MCP（JSON-RPC 2.0 over stdio）服务端 `lib/mcp.js`（bin：`k-graph-saas-mcp`），直接复用上述全部 **13 个**图谱与研究工具及凭据存储规则，不产生重复工具定义：
 
+**用 Docker 运行 MCP**（Linux amd64 / arm64）。这只启动 stdio 服务，不包含知识库后端。让 MCP 客户端从本机环境传入 `KGRAPH_API_KEY` 和容器可访问的 `KGRAPH_API_URL`。Docker Desktop 访问宿主机上的 API 时可用 `http://host.docker.internal:5050`，不要填容器自身的 `127.0.0.1`。
+
+```bash
+docker run --rm -i -e KGRAPH_API_URL -e KGRAPH_API_KEY ghcr.io/kriswuli006/k-graph-saas-mcp:0.1.0
+```
+
+将 `docker` 设为客户端命令，后面的参数逐项填入 `args`；保留 `-i`，不要加 `-t`。直接在终端运行时，进程会等待一行一条的 JSON-RPC 消息。
+
 - **通用 MCP 配置（OpenClaw / Hermes-Agent / Pi / Claude Code / Cursor）**：
 
 ```json

@@ -28,6 +28,16 @@ npx @deepseek-ai/dsh web
 
 The same package builds a zero-dependency MCP (JSON-RPC 2.0 over stdio) server at `lib/mcp.js` (bin: `k-graph-saas-mcp`), reusing the exact 13 knowledge graph and research tools plus credential store without duplicating tool definitions:
 
+**Run MCP with Docker** (Linux amd64 / arm64). This starts only the stdio server, not the knowledge base backend. Pass `KGRAPH_API_KEY` and a container-reachable `KGRAPH_API_URL` through the client environment. On Docker Desktop, use `http://host.docker.internal:5050` for an API running on your host.
+
+```bash
+docker run --rm -i -e KGRAPH_API_URL -e KGRAPH_API_KEY ghcr.io/kriswuli006/k-graph-saas-mcp:0.1.0
+```
+
+Set the client command to `docker` and pass the remaining arguments individually. Keep `-i` without a TTY. The server waits for newline-delimited JSON-RPC on stdin.
+
+**Run directly with Node.js:**
+
 ```json
 {
   "mcpServers": {
