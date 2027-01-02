@@ -194,11 +194,11 @@ export class KGraphClient {
     return res.data;
   }
 
-  async dualRetrieve(kb_id, { query, mode = 'hybrid', max_entities = 12, max_communities = 5, max_hops = 2 }, signal) {
+  async dualRetrieve(kb_id, { query, mode = 'hybrid', max_entities = 12, max_communities = 5, max_hops = 2, evidence_top_k, as_of }, signal) {
     const res = await this.request('/api/graph/dual-retrieve', {
       method: 'POST',
       query: { kb_id },
-      body: { query, mode, max_entities, max_communities, max_hops },
+      body: { query, mode, max_entities, max_communities, max_hops, evidence_top_k, as_of },
       signal,
     });
     return res.data;

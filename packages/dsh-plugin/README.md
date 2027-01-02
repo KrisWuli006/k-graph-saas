@@ -5,7 +5,7 @@
 ## 融合架构（Route C）
 
 - **Host 侧（`lib/index.js`）**：
-  - 向 `ctx.tools` 注册 13 个原生 Agent 工具，让 DeepSeek Harness 对话中的模型直接检索知识库、查询 Neo4j 子图、分析 1–8 跳最短路径与原文证据、执行 GraphRAG 社区洞察与 LightRAG 双层融合检索、追踪 Graphiti 时序事实冲突、发起全网研究、查看网页版本 Diff、导出带引用的研究报告与读取 3D 图谱历史帧。
+  - 向 `ctx.tools` 注册 13 个原生 Agent 工具，让 DeepSeek Harness 对话中的模型直接检索知识库、查询 Neo4j 子图、分析 1–8 跳最短路径与原文证据、执行GraphRAG 社区洞察与带关系出处的 LightRAG 双层融合检索、按截止时间读取历史帧、追踪 Graphiti 时序事实冲突、发起全网研究、查看网页版本 Diff、导出带引用的研究报告与读取 3D 图谱历史帧。
   - 向 `ctx.webServer` 注册受鉴权保护的 `/api/kgraph` BFF 代理路由（`auth: 'required'`），仅放行白名单路径并由 Host 注入凭据；API Key / JWT 仅保存在 `$DSH_HOME/k-graph-saas.json`（权限 `0600`），浏览器端不接触明文凭据。
 - **Client UI 侧（`lib/client.js`）**：
   - 在 `dsh` 左侧导航注册 **「知识图谱」主面板**（`sidebar.panellist` + `main`）。
@@ -63,12 +63,14 @@ npx @deepseek-ai/dsh web
 | `kgraph_research_report` | 读取或导出研究团队报告（JSON / MD / HTML） |
 | `kgraph_frames` | 读取实时 3D 图谱、历史帧或保存新快照 |
 | `kgraph_insights` | GraphRAG 社区发现、PageRank 枢纽、跨社区桥梁与图谱健康体检 |
-| `kgraph_dual_retrieve` | LightRAG 风格 Local 实体邻域 + Global 社区主题 RRF 双层融合检索 |
+| `kgraph_dual_retrieve` | Local 实体关系 + Global 社区主题 RRF 检索；可显式开启当前文档候选，或按 `as_of` 读取历史快照 |
 | `kgraph_evolution` | Graphiti 风格跨历史帧时序演化与事实冲突/目标漂移雷达 |
 
 ## 标准 MCP Server（接入 Agno / OpenClaw / Hermes-Agent / Pi / Claude Code / Cursor）
 
 本包同时构建并导出零外部运行时依赖的标准 MCP（JSON-RPC 2.0 over stdio）服务端 `lib/mcp.js`（bin：`k-graph-saas-mcp`），直接复用上述全部 **13 个**图谱与研究工具及凭据存储规则，不产生重复工具定义：
+
+**源码版 0.2.0**：配合相同版本的后端，从仓库根目录运行 `node packages/dsh-plugin/lib/mcp.js`。给 `kgraph_dual_retrieve` 设置 `evidence_top_k` 可额外读取当前文档（默认 0，最多 20，可能调用模型）；或只传 `as_of` 读取历史帧。下方 0.1.0 镜像不转发这两个参数。[查询示例及边界](../../docs/advanced/knowledge-base-graph.md#双层检索与历史截止时间) · [与 GitNexus 联查](../../examples/code-evidence/README.md)
 
 **用 Docker 运行 MCP**（Linux amd64 / arm64）。这只启动 stdio 服务，不包含知识库后端。让 MCP 客户端从本机环境传入 `KGRAPH_API_KEY` 和容器可访问的 `KGRAPH_API_URL`。Docker Desktop 访问宿主机上的 API 时可用 `http://host.docker.internal:5050`，不要填容器自身的 `127.0.0.1`。
 

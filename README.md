@@ -50,6 +50,8 @@ node examples/evidence-walk/compare.mjs
 
 **用自己的文档试一遍：** [创建 Milvus 知识库](docs/intro/knowledge-base.md)，完成文档索引，再[配置抽取模型并提交图谱构建任务](docs/advanced/knowledge-base-graph.md#构建知识图谱)。仅上传文件不会自动构图。
 
+**查一条关系，核对它的出处。** [双层检索](docs/advanced/knowledge-base-graph.md#双层检索与历史截止时间)为每条实时本地关系附上一处文档来源。用 `evidence_top_k` 补充文档候选，或用 `as_of` 查询指定时刻之前保存的快照。也可在本机[并列查看业务证据与 GitNexus 代码调用关系](examples/code-evidence/README.md)。
+
 ## 核心能力
 
 | 能力 | 说明 |
@@ -58,7 +60,7 @@ node examples/evidence-walk/compare.mjs
 | **多租户隔离** | 用户 / 部门 / 共享范围三级权限，知识库、图谱、Skills、模型按租户隔离 |
 | **文档接入与 RAG** | PDF、Word、PPT、Markdown、网页自动解析、分块与向量索引（Milvus），内置检索测试与 RAG 评估 |
 | **图谱构建与证据链** | LLM 抽取实体与关系写入 Neo4j；支持 1–8 跳路径分析、逆向遍历、原文行号定位、Markdown 证据导出与可选 AI 讲解 |
-| **图谱深度洞察与双层检索** | 融合社区发现与 PageRank 枢纽/跨社区桥梁（GraphRAG 范式）、Local+Global RRF 双层图谱检索（LightRAG 范式）、跨历史帧事实冲突雷达（Graphiti 范式）与 0–100 图谱健康体检（Cognee 范式） |
+| **图谱深度洞察与双层检索** | 融合社区发现与 PageRank 枢纽/跨社区桥梁（GraphRAG 范式）、带来源的 Local+Global RRF 双层图谱检索（LightRAG 范式）、按 `as_of` 隔离历史帧、跨历史帧事实冲突雷达（Graphiti 范式）与 0–100 图谱健康体检（Cognee 范式） |
 | **全网研究与订阅监控** | 按问题自动建专题知识库、公开网页去重订阅、定时变化监测、未读变化提醒与无历史失败来源清理 |
 | **时间轴与研究团队** | 不可变网页快照时间轴、逐行版本 Diff、团队共享研究记忆、三研究员加主编带版本引用报告（Markdown / HTML 导出） |
 | **3D 图谱与情报大屏** | 3D 交互实体图谱、历史帧快照保存与增删对比，实时聚合专题变化与图谱拓扑 |

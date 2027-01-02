@@ -20,6 +20,8 @@ from k_graph_saas.modules.identity.repositories.login_sessions import LoginSessi
 from k_graph_saas.modules.identity.security import AuthUtils
 from k_graph_saas.modules.knowledge.models import KnowledgeBase, KnowledgeChunk, KnowledgeFile, KnowledgeGraphEntityMention
 from k_graph_saas.modules.knowledge.repositories.graphs import KnowledgeGraphRepository
+from k_graph_saas.modules.knowledge.research_models import ResearchFrame
+from k_graph_saas.modules.knowledge.runtime import knowledge_base
 from k_graph_saas.modules.knowledge.services import graph_evidence
 from k_graph_saas.shared.datetime import utc_now
 from k_graph_saas.shared.errors import DomainError
@@ -293,3 +295,101 @@ async def _seed(manager):
             "extractor_type": "llm",
         }
         await KnowledgeGraphRepository().upsert_chunk_graph(kb_id="one", file_id=fid, chunk_id=cid, entities=entities, triples=[triple])
+
+
+async def test_dual_prioritizes_late_hit_and_binds_current_sources(lab, monkeypatch):
+    """图谱默认不调用模型；目标、邻接点和关系均位于原始截断线之后。"""
+    query = AsyncMock(side_effect=AssertionError("图谱查询不应自动调用嵌入或重排"))
+    monkeypatch.setattr(knowledge_base, "aquery", query)
+    entities = [{"entity_id": f"0{i:04}", "name": f"路人{i:04}"} for i in range(520)]
+    entities.extend([{"entity_id": "zz1", "name": "潮汐索引"}, {"entity_id": "zz2", "name": "白鹭物流"}])
+    for entity in entities:
+        entity.update(kb_id="one", label="实体", normalized_name=entity["name"])
+    triple = {
+        "kb_id": "one",
+        "source_entity_id": "zz1",
+        "target_entity_id": "zz2",
+        "relation_type": "供应",
+        "triple_id": "zz",
+        "content": "潮汐索引 → 供应 → 白鹭物流",
+        "text": "供应",
+        "extractor_type": "llm",
+    }
+    await KnowledgeGraphRepository().upsert_chunk_graph(kb_id="one", file_id="b", chunk_id="b1", entities=entities, triples=[triple])
+    url = "/api/graph/dual-retrieve?kb_id=one"
+    response = await lab.client.post(url, json={"query": "潮汐索引"})
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    data = response.json()
+    assert data["fused_entities"][0]["id"] == "zz1"
+    assert data["limited"] and data["evidence"] == []
+    assert [(t["id"], t["source"]["chunk_id"]) for t in data["local_triples"]] == [("zz", "b1")]
+    assert data["local_triples"][0]["source"]["generation"] == 1
+    assert "复核单.md" in data["fused_context_markdown"]
+    assert (await lab.client.post(url, json={"query": "供应"})).json()["local_triples"][0]["id"] == "zz"
+    assert (await lab.client.post(url, json={"query": "月球基地"})).json()["fused_entities"] == []
+    query.assert_not_awaited()
+
+
+async def test_dual_document_seeds_and_revoked_access(lab, monkeypatch):
+    """文档按检索顺序回查；拒绝过期、跨文件和无权限来源，召回不能伪造摘录。"""
+    url = "/api/graph/dual-retrieve?kb_id=one"
+    payload = {"query": "替代称谓", "evidence_top_k": 5}
+    hits = [
+        {"metadata": {"chunk_id": cid, "file_id": fid, "generation": gen}, "content": "不可信内容", "score": 0.5, "score_type": "hybrid"}
+        for cid, fid, gen in [("old", "a", 1), ("a1", "b", 2), ("hidden", "gone", 1), ("b2", "b", 1), ("a1", "a", 1)]
+    ]
+    query = AsyncMock(return_value=hits)
+    monkeypatch.setattr(knowledge_base, "aquery", query)
+    forbidden = {"Authorization": "Bearer " + lab.tokens["other"]}
+    assert (await lab.client.post(url, headers=forbidden, json=payload)).status_code == 403
+    query.assert_not_awaited()
+    response = await lab.client.post(url, json=payload)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert [item["chunk_id"] for item in data["evidence"]] == ["b2"]
+    assert data["evidence"][0]["excerpt"].startswith("丙交给乙")
+    assert "不可信内容" not in response.text
+    assert "c" in {item["id"] for item in data["local_entities"]}
+    query.assert_awaited_once_with("替代称谓", "one", final_top_k=5)
+
+    async def revoke(*args, **kwargs):
+        async with lab.manager.get_async_session_context() as db:
+            await db.execute(update(KnowledgeBase).where(KnowledgeBase.kb_id == "one").values(share_config=None))
+        return hits
+
+    query.side_effect = revoke
+    assert (await lab.client.post(url, json=payload)).status_code == 403
+
+
+async def test_dual_as_of_never_falls_forward_or_uses_current_evidence(lab, monkeypatch):
+    """早于第一帧应失败；时间相同选较大的帧 ID；历史不能调用当前知识库。"""
+    query = AsyncMock(side_effect=AssertionError("不能以当前证据补历史"))
+    monkeypatch.setattr(knowledge_base, "aquery", query)
+    when = utc_now()
+    async with lab.manager.get_async_session_context() as db:
+        for i, (kb_id, name, delta) in enumerate([("one", "旧档", 0), ("one", "历史档案", 0), ("one", "未来", 1), ("two", "其他库", 0)], 1):
+            db.add(
+                ResearchFrame(
+                    id=i,
+                    kb_id=kb_id,
+                    title=name,
+                    digest=str(i),
+                    captured_at=when + timedelta(days=delta),
+                    graph={"nodes": [{"id": "a", "name": name}], "edges": []},
+                    node_count=1,
+                    edge_count=0,
+                )
+            )
+    url = "/api/graph/dual-retrieve?kb_id=one"
+    payload = {"query": "历史档案", "as_of": when.isoformat()}
+    response = await lab.client.post(url, json=payload)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["snapshot"]["id"] == 2 and data["evidence"] == []
+    assert data["fused_entities"][0]["name"] == "历史档案"
+    assert "历史快照" in data["fused_context_markdown"]
+    too_early = {**payload, "as_of": (when - timedelta(seconds=1)).isoformat()}
+    assert (await lab.client.post(url, json=too_early)).status_code == 404
+    for invalid in ({"as_of": "2026-01-01"}, {"as_of": 1234}, {"evidence_top_k": 1}, {"evidence_top_k": 21}):
+        assert (await lab.client.post(url, json={**payload, **invalid})).status_code == 422
+    query.assert_not_awaited()

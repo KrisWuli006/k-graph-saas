@@ -231,3 +231,34 @@ test('built lib/mcp.js works directly and through a bin symlink with isolated DS
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test('dual retrieval keeps historical and live queries separate on the wire', async () => {
+  const requests = [];
+  const configStore = { getResolved: () => ({ baseUrl: 'http://fixture', timeoutMs: 1000 }) };
+  const client = new KGraphClient(configStore, {
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(init.body));
+      return Response.json({ evidence: [{ chunk_id: 'c1' }] });
+    },
+  });
+  const handle = createMcpHandler({ client });
+  const call = (extra) => handle({
+    jsonrpc: '2.0', id: 7, method: 'tools/call',
+    params: { name: 'kgraph_dual_retrieve', arguments: { kb_id: 'kb', query: '站点', ...extra } },
+  });
+  const stamp = '2026-12-01T11:30:00+08:00';
+  const live = await call({ evidence_top_k: 4 });
+  assert.equal(JSON.parse(live.result.content[0].text).evidence[0].chunk_id, 'c1');
+  await call({ as_of: stamp });
+  await call({});
+  assert.equal(requests[0].evidence_top_k, 4);
+  assert.equal(requests[1].as_of, stamp);
+  assert.ok(!('evidence_top_k' in requests[1]));
+  assert.ok(!('as_of' in requests[2]) && !('evidence_top_k' in requests[2]));
+  for (const invalid of [{ as_of: null }, { as_of: stamp, evidence_top_k: 1 }, { evidence_top_k: '3' }, { evidence_top_k: 21 }, { asOf: stamp }]) {
+    const response = await call(invalid);
+    assert.ok(response.error || response.result?.isError);
+  }
+  assert.equal(requests.length, 3);
+});

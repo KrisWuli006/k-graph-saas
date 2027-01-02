@@ -339,11 +339,11 @@ var KGraphClient = class {
     const res = await this.request("/api/graph/insights", { query: { kb_id }, signal });
     return res.data;
   }
-  async dualRetrieve(kb_id, { query, mode = "hybrid", max_entities = 12, max_communities = 5, max_hops = 2 }, signal) {
+  async dualRetrieve(kb_id, { query, mode = "hybrid", max_entities = 12, max_communities = 5, max_hops = 2, evidence_top_k, as_of }, signal) {
     const res = await this.request("/api/graph/dual-retrieve", {
       method: "POST",
       query: { kb_id },
-      body: { query, mode, max_entities, max_communities, max_hops },
+      body: { query, mode, max_entities, max_communities, max_hops, evidence_top_k, as_of },
       signal
     });
     return res.data;
@@ -963,7 +963,7 @@ function createKGraphTools(client) {
     }),
     makeTool({
       name: "kgraph_dual_retrieve",
-      description: "Run LightRAG-style dual-level graph retrieval combining Local entity neighborhoods and Global community themes with Reciprocal Rank Fusion (RRF).",
+      description: "Search local graph facts and global communities. Check limited and snapshot before citing. Live triples include sources. Document candidates are not proof of a relationship.",
       parameters: {
         required: ["kb_id", "query"],
         properties: {
@@ -972,10 +972,24 @@ function createKGraphTools(client) {
           mode: { type: "string", enum: ["hybrid", "local", "global"], description: 'Retrieval mode (default "hybrid").' },
           max_entities: { type: "integer", description: "Max fused entities 1-50 (default 12)." },
           max_communities: { type: "integer", description: "Max global communities 1-20 (default 5)." },
-          max_hops: { type: "integer", description: "Local neighborhood hop depth 1-3 (default 2)." }
+          max_hops: { type: "integer", description: "Local neighborhood hop depth 1-3 (default 2)." },
+          evidence_top_k: {
+            type: "integer",
+            minimum: 0,
+            maximum: 20,
+            description: "Also retrieve current document candidates. Default 0. May call configured embedding/reranking models; use only when requested. Incompatible with as_of."
+          },
+          as_of: { type: "string", format: "date-time", description: "Search the last saved snapshot at or before this ISO timestamp with timezone, never live data." }
         }
       },
       async execute(args, signal) {
+        if (args.as_of !== void 0 && (typeof args.as_of !== "string" || !args.as_of.trim())) {
+          throw new Error("as_of must be a non-empty timestamp with timezone");
+        }
+        if (args.evidence_top_k !== void 0 && (!Number.isInteger(args.evidence_top_k) || args.evidence_top_k < 0 || args.evidence_top_k > 20)) {
+          throw new Error("evidence_top_k must be an integer in [0, 20]");
+        }
+        if (args.as_of && args.evidence_top_k) throw new Error("as_of cannot include live evidence");
         return client.dualRetrieve(
           args.kb_id,
           {
@@ -983,7 +997,9 @@ function createKGraphTools(client) {
             mode: args.mode || "hybrid",
             max_entities: Math.max(1, Math.min(50, Number(args.max_entities) || 12)),
             max_communities: Math.max(1, Math.min(20, Number(args.max_communities) || 5)),
-            max_hops: Math.max(1, Math.min(3, Number(args.max_hops) || 2))
+            max_hops: Math.max(1, Math.min(3, Number(args.max_hops) || 2)),
+            evidence_top_k: args.evidence_top_k,
+            as_of: args.as_of
           },
           signal
         );
@@ -1008,7 +1024,7 @@ function createKGraphTools(client) {
 
 // src/mcp/stdio-server.js
 var MCP_SERVER_NAME = "k-graph-saas-mcp";
-var MCP_SERVER_VERSION = "0.1.0";
+var MCP_SERVER_VERSION = "0.2.0";
 var SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"];
 var MUTATING_TOOLS = /* @__PURE__ */ new Set(["kgraph_research_create", "kgraph_frames"]);
 function jsonRpcError(id, code, message) {
@@ -1079,6 +1095,10 @@ function createMcpHandler({ configStore, client } = {}) {
       const tool = toolMap.get(toolName);
       const required = Array.isArray(tool.parameters?.required) ? tool.parameters.required : [];
       const properties = tool.parameters?.properties || {};
+      const unknown = Object.keys(args).filter((field) => !Object.prototype.hasOwnProperty.call(properties, field));
+      if (unknown.length && tool.parameters?.additionalProperties === false) {
+        return isNotification ? null : jsonRpcError(id, -32602, `Unknown argument "${unknown[0]}" for ${toolName}`);
+      }
       for (const field of required) {
         const value = args[field];
         const expectedType = properties[field]?.type;

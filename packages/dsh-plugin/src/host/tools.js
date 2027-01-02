@@ -347,7 +347,7 @@ export function createKGraphTools(client) {
 
     makeTool({
       name: 'kgraph_dual_retrieve',
-      description: 'Run LightRAG-style dual-level graph retrieval combining Local entity neighborhoods and Global community themes with Reciprocal Rank Fusion (RRF).',
+      description: 'Search local graph facts and global communities. Check limited and snapshot before citing. Live triples include sources. Document candidates are not proof of a relationship.',
       parameters: {
         required: ['kb_id', 'query'],
         properties: {
@@ -357,9 +357,22 @@ export function createKGraphTools(client) {
           max_entities: { type: 'integer', description: 'Max fused entities 1-50 (default 12).' },
           max_communities: { type: 'integer', description: 'Max global communities 1-20 (default 5).' },
           max_hops: { type: 'integer', description: 'Local neighborhood hop depth 1-3 (default 2).' },
+          evidence_top_k: {
+            type: 'integer', minimum: 0, maximum: 20,
+            description: 'Also retrieve current document candidates. Default 0. May call configured embedding/reranking models; use only when requested. Incompatible with as_of.',
+          },
+          as_of: { type: 'string', format: 'date-time', description: 'Search the last saved snapshot at or before this ISO timestamp with timezone, never live data.' },
         },
       },
       async execute(args, signal) {
+        if (args.as_of !== undefined && (typeof args.as_of !== 'string' || !args.as_of.trim())) {
+          throw new Error('as_of must be a non-empty timestamp with timezone');
+        }
+        if (args.evidence_top_k !== undefined &&
+            (!Number.isInteger(args.evidence_top_k) || args.evidence_top_k < 0 || args.evidence_top_k > 20)) {
+          throw new Error('evidence_top_k must be an integer in [0, 20]');
+        }
+        if (args.as_of && args.evidence_top_k) throw new Error('as_of cannot include live evidence');
         return client.dualRetrieve(
           args.kb_id,
           {
@@ -368,6 +381,8 @@ export function createKGraphTools(client) {
             max_entities: Math.max(1, Math.min(50, Number(args.max_entities) || 12)),
             max_communities: Math.max(1, Math.min(20, Number(args.max_communities) || 5)),
             max_hops: Math.max(1, Math.min(3, Number(args.max_hops) || 2)),
+            evidence_top_k: args.evidence_top_k,
+            as_of: args.as_of,
           },
           signal,
         );

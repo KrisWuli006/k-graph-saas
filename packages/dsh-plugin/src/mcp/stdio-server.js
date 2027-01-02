@@ -7,7 +7,7 @@ import { KGraphClient } from '../host/client.js';
 import { createKGraphTools } from '../host/tools.js';
 
 export const MCP_SERVER_NAME = 'k-graph-saas-mcp';
-export const MCP_SERVER_VERSION = '0.1.0';
+export const MCP_SERVER_VERSION = '0.2.0';
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
 
 const MUTATING_TOOLS = new Set(['kgraph_research_create', 'kgraph_frames']);
@@ -102,6 +102,10 @@ export function createMcpHandler({ configStore, client } = {}) {
       const tool = toolMap.get(toolName);
       const required = Array.isArray(tool.parameters?.required) ? tool.parameters.required : [];
       const properties = tool.parameters?.properties || {};
+      const unknown = Object.keys(args).filter((field) => !Object.prototype.hasOwnProperty.call(properties, field));
+      if (unknown.length && tool.parameters?.additionalProperties === false) {
+        return isNotification ? null : jsonRpcError(id, -32602, `Unknown argument "${unknown[0]}" for ${toolName}`);
+      }
       for (const field of required) {
         const value = args[field];
         const expectedType = properties[field]?.type;

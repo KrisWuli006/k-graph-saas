@@ -50,6 +50,8 @@ The example compares the top three lines from TF-IDF retrieval with a path throu
 
 **Try your own data:** [Create a Milvus knowledge base](docs/intro/knowledge-base.md), index your documents, then [configure the extraction model and start a graph build](docs/advanced/knowledge-base-graph.md#构建知识图谱). Uploading a file alone does not build the graph.
 
+**Check a graph result against a document or past snapshot.** [Dual retrieval](packages/dsh-plugin/README.en.md) returns one source per live local relationship. Add document candidates with `evidence_top_k`, or use `as_of` to search the most recent snapshot saved by that time. [Pair a business query with a local GitNexus symbol lookup](examples/code-evidence/README.md).
+
 ## What k-graph-saas Can Do
 
 k-graph-saas is built for teams that need control over their data, models, and permissions:

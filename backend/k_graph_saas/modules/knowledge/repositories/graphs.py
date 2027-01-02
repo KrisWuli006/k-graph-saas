@@ -189,6 +189,47 @@ class KnowledgeGraphRepository:
         async with pg_manager.get_async_session_context() as session:
             return [dict(row) for row in (await session.execute(query)).mappings()]
 
+    @staticmethod
+    async def retrieval_sources(session, kb_id: str, triple_ids: list[str]) -> dict[str, dict]:
+        """一次读取每条命中关系的首个可见出处，避免逐条查询。"""
+        if not triple_ids:
+            return {}
+        query, identifier = KnowledgeGraphRepository._evidence_query(kb_id, None, "triple")
+        query = (
+            query.add_columns(identifier.label("triple_id"))
+            .where(identifier.in_(triple_ids))
+            .distinct(identifier)
+            .order_by(identifier, KnowledgeChunk.file_id, KnowledgeChunk.chunk_index, KnowledgeChunk.chunk_id)
+        )
+        return {row["triple_id"]: dict(row) for row in (await session.execute(query)).mappings()}
+
+    @staticmethod
+    async def retrieval_chunks(session, kb_id: str, chunk_ids: list[str]) -> dict[str, dict]:
+        """从当前代次读取文档候选；未建图的库同样可以返回正文。"""
+        chunk, file = KnowledgeChunk, KnowledgeFile
+        query = (
+            select(
+                chunk.chunk_id,
+                chunk.file_id,
+                file.filename,
+                chunk.generation,
+                chunk.chunk_index,
+                chunk.start_line,
+                chunk.end_line,
+                func.substr(chunk.content, 1, 600).label("excerpt"),
+                (func.length(chunk.content) > 600).label("truncated"),
+            )
+            .join(file, (chunk.file_id == file.file_id) & (chunk.kb_id == file.kb_id))
+            .where(
+                chunk.kb_id == kb_id,
+                chunk.chunk_id.in_(chunk_ids),
+                file.active_generation == chunk.generation,
+                file.deleted_at.is_(None),
+                file.is_folder.is_(False),
+            )
+        )
+        return {row["chunk_id"]: dict(row) for row in (await session.execute(query)).mappings()}
+
     async def path_evidence(self, kb_id: str, pairs: list[tuple[str, str]], file_id: str | None) -> list[dict[str, Any]]:
         """用一次查询核对整条路径的关系、方向、精确来源和可见代次。"""
         query, identifier = self._evidence_query(kb_id, file_id, "triple")

@@ -7,20 +7,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import Counter, defaultdict
-from typing import Any, Literal
+from datetime import datetime
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from k_graph_saas.infrastructure.postgres.manager import pg_manager
 from k_graph_saas.modules.knowledge.repositories import research as research_repo
 from k_graph_saas.modules.knowledge.repositories import research_frames as frames_repo
+from k_graph_saas.modules.knowledge.repositories.graphs import KnowledgeGraphRepository
 from k_graph_saas.shared.datetime import utc_isoformat, utc_now
+from k_graph_saas.shared.errors import StateConflictError
 
 DualMode = Literal["hybrid", "local", "global"]
 
-_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[a-z0-9_]{2,}", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]{2,}", re.IGNORECASE)
+_ISO_WITH_TIMEZONE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
 
 
 class DualRetrieveRequest(BaseModel):
@@ -33,6 +38,30 @@ class DualRetrieveRequest(BaseModel):
     max_entities: int = Field(default=12, ge=1, le=50)
     max_communities: int = Field(default=5, ge=1, le=20)
     max_hops: int = Field(default=2, ge=1, le=3)
+    evidence_top_k: int = Field(default=0, ge=0, le=20)
+    as_of: AwareDatetime | None = None
+
+    @field_validator("as_of", mode="before")
+    @classmethod
+    def parse_as_of(cls, value):
+        """只接受带时区的 ISO 时间，不猜测数字时间戳的单位。"""
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _ISO_WITH_TIMEZONE_RE.fullmatch(value):
+            raise ValueError("as_of 必须是带时区的 ISO 8601 时间")
+        offset = value[-6:] if value[-1] != "Z" else "+00:00"
+        if (offset != "+00:00" and int(offset[1:3]) > 23) or (offset != "+00:00" and int(offset[4:]) > 59):
+            raise ValueError("as_of 时区偏移无效")
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    @model_validator(mode="after")
+    def check_scope(self) -> Self:
+        """历史快照和实时文档召回互斥。"""
+        if self.as_of is not None and self.evidence_top_k:
+            raise ValueError("历史快照不支持当前文档召回")
+        if "\x00" in self.query:
+            raise ValueError("检索问题含有无效字符")
+        return self
 
 
 def _normalize_graph(graph: dict[str, Any] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -77,14 +106,13 @@ def _normalize_graph(graph: dict[str, Any] | None) -> tuple[list[dict[str, Any]]
 
 
 def _tokenize(text: str) -> set[str]:
-    lowered = text.lower().strip()
-    if not lowered:
-        return set()
-    tokens = set(_TOKEN_RE.findall(lowered))
-    # Preserve CJK bigrams for stronger Chinese phrase matching
-    cjk_chars = [ch for ch in lowered if "\u4e00" <= ch <= "\u9fff"]
-    for idx in range(len(cjk_chars) - 1):
-        tokens.add(cjk_chars[idx] + cjk_chars[idx + 1])
+    """中文仅在连续字串内组双字词，不让单个常用字成为宽泛命中。"""
+    tokens = set()
+    for word in _TOKEN_RE.findall(text.lower()):
+        if "\u4e00" <= word[0] <= "\u9fff":
+            tokens.update(word[i : i + 2] for i in range(len(word) - 1))
+        else:
+            tokens.add(word)
     return tokens
 
 
@@ -94,7 +122,9 @@ def _match_score(query: str, query_tokens: set[str], text: str) -> float:
         return 0.0
     q = query.lower().strip()
     score = 0.0
-    if q and q in candidate:
+    if q == candidate:
+        score += 8.0
+    elif q and q in candidate:
         score += 4.0
     elif candidate in q and len(candidate) >= 2:
         score += 3.0
@@ -184,14 +214,25 @@ def detect_communities(
     )
 
     node_to_community: dict[str, int] = {}
+    for comm_idx, members in enumerate(raw_clusters, start=1):
+        for member in members:
+            node_to_community[member["id"]] = comm_idx
+
+    # 一次分配所有边，避免每个社区都扫描两遍整张图。
+    internal: dict[int, list[dict]] = defaultdict(list)
+    boundary: Counter[int] = Counter()
+    for edge in edges:
+        source = node_to_community[edge["source_id"]]
+        target = node_to_community[edge["target_id"]]
+        if source == target:
+            internal[source].append(edge)
+        else:
+            boundary[source] += 1
+            boundary[target] += 1
+
     communities: list[dict[str, Any]] = []
     for comm_idx, members in enumerate(raw_clusters, start=1):
-        member_ids = {m["id"] for m in members}
-        for mid in member_ids:
-            node_to_community[mid] = comm_idx
-
-        internal_edges = [e for e in edges if e["source_id"] in member_ids and e["target_id"] in member_ids]
-        boundary_edges = [e for e in edges if (e["source_id"] in member_ids) ^ (e["target_id"] in member_ids)]
+        internal_edges = internal[comm_idx]
         sorted_members = sorted(members, key=lambda m: (-pagerank.get(m["id"], 0.0), m["name"], m["id"]))
         type_counts = Counter(m["type"] for m in members)
         rel_counts = Counter(e["type"] for e in internal_edges)
@@ -209,7 +250,7 @@ def detect_communities(
         dominant_types = [t for t, _ in type_counts.most_common(3)]
         top_rels = [r for r, _ in rel_counts.most_common(3)]
         cohesion = round(
-            len(internal_edges) / max(1, len(internal_edges) + len(boundary_edges)),
+            len(internal_edges) / max(1, len(internal_edges) + boundary[comm_idx]),
             3,
         )
         rel_clause = f"，核心关系：{' / '.join(top_rels)}" if top_rels else ""
@@ -223,7 +264,7 @@ def detect_communities(
                 "label": f"{anchor} 社区",
                 "size": len(members),
                 "internal_edges": len(internal_edges),
-                "boundary_edges": len(boundary_edges),
+                "boundary_edges": boundary[comm_idx],
                 "cohesion": cohesion,
                 "dominant_types": dominant_types,
                 "top_relations": top_rels,
@@ -391,50 +432,44 @@ def compute_graph_insights(graph: dict[str, Any]) -> dict[str, Any]:
 def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -> dict[str, Any]:
     """LightRAG 风格双层检索（Local 实体邻域 + Global 社区主题 + RRF 融合）。"""
     nodes, edges = _normalize_graph(graph)
-    if not nodes:
+    limited = bool(graph.get("limited"))
+    warning = "图谱已截断，以下结果只覆盖部分实体和关系。" if limited else ""
+    node_map = {n["id"]: n for n in nodes}
+    q_tokens = _tokenize(request.query)
+    overview = request.query.lower() in {"概览", "总结", "全景", "图谱概览", "overview", "summary"}
+    exact = {n["id"] for n in nodes if n["name"].lower() == request.query.lower()}
+    seed_scores = {nid: 8.0 for nid in exact}
+    if not exact:
+        for node in nodes:
+            score = max(_match_score(request.query, q_tokens, node[field]) for field in ("name", "type"))
+            if score:
+                seed_scores[node["id"]] = score
+    # 关系本身命中才将两端都作为起点；只命中实体时，不能额外多走一跳。
+    relation_scores = {label: _match_score(request.query, q_tokens, label) for label in {edge["type"] for edge in edges}}
+    for edge in edges:
+        if score := relation_scores[edge["type"]]:
+            for endpoint in (edge["source_id"], edge["target_id"]):
+                seed_scores[endpoint] = max(seed_scores.get(endpoint, 0.0), score * 0.85)
+    for nid, rank in graph.get("seed_ranks", {}).items():
+        seed_scores[nid] = seed_scores.get(nid, 0.0) + 4.0 / rank
+
+    if not nodes or (not seed_scores and not overview):
+        message = "图谱未命中，请核对关键词或查看文档候选。" if nodes else "当前知识库暂无可检索的实体图谱。"
         return {
             "query": request.query,
             "mode": request.mode,
+            "limited": limited,
             "local_entities": [],
             "local_triples": [],
             "global_communities": [],
             "fused_entities": [],
-            "fused_context_markdown": f"## 图谱检索结果：{request.query}\n\n当前知识库暂无可检索的实体图谱。",
+            "fused_context_markdown": f"## 图谱检索结果：{request.query}\n\n{warning}{message}",
         }
-
-    insights = compute_graph_insights({"nodes": nodes, "edges": edges, "limited": bool((graph or {}).get("limited"))})
-    node_map = {n["id"]: n for n in nodes}
-    pagerank = {ent["id"]: ent["pagerank"] for comm in insights["communities"] for ent in comm["top_entities"]}
-    for hub in insights["top_hubs"]:
-        pagerank.setdefault(hub["id"], hub["pagerank"])
-    q_tokens = _tokenize(request.query)
-
-    # 1. Local layer: match entities + expand up to max_hops
-    scored_entities: list[tuple[float, dict[str, Any]]] = []
-    for n in nodes:
-        sc = _match_score(request.query, q_tokens, f"{n['name']} {n['type']}")
-        if sc > 0:
-            scored_entities.append((round(sc + pagerank.get(n["id"], 0.0) * 2.0, 4), n))
-    # Also match relations directly to pull endpoint entities into local seeds
-    matched_edges: list[tuple[float, dict[str, Any]]] = []
-    for e in edges:
-        src_name = node_map[e["source_id"]]["name"]
-        dst_name = node_map[e["target_id"]]["name"]
-        sc = _match_score(request.query, q_tokens, f"{src_name} {e['type']} {dst_name}")
-        if sc > 0:
-            matched_edges.append((sc, e))
-
-    seed_scores: dict[str, float] = {}
-    for sc, n in scored_entities:
-        seed_scores[n["id"]] = max(seed_scores.get(n["id"], 0.0), sc)
-    for sc, e in matched_edges:
-        seed_scores[e["source_id"]] = max(seed_scores.get(e["source_id"], 0.0), sc * 0.85)
-        seed_scores[e["target_id"]] = max(seed_scores.get(e["target_id"], 0.0), sc * 0.85)
-
-    # Fallback to top PageRank hubs when query is high-level thematic ("总结/概览/全景")
-    if not seed_scores:
-        for hub in insights["top_hubs"][: request.max_entities]:
-            seed_scores[hub["id"]] = round(0.5 + hub["pagerank"] * 5.0, 4)
+    pagerank = compute_pagerank(nodes, edges)
+    if overview and not seed_scores:
+        seed_scores = {nid: 0.5 for nid in node_map}
+    for nid in seed_scores:
+        seed_scores[nid] = round(seed_scores[nid] + pagerank[nid] * 2.0, 4)
 
     local_ranked_ids = [nid for nid, _ in sorted(seed_scores.items(), key=lambda kv: (-kv[1], kv[0]))[: request.max_entities]]
     local_set = set(local_ranked_ids)
@@ -445,10 +480,10 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
         adj[e["source_id"]].append(e)
         adj[e["target_id"]].append(e)
 
-    frontier = set(local_set)
+    frontier = local_ranked_ids
     visited_nodes = set(local_set)
     local_edge_map: dict[str, dict[str, Any]] = {}
-    for _ in range(request.max_hops):
+    for _ in range(request.max_hops if request.mode != "global" else 0):
         next_frontier: set[str] = set()
         for nid in frontier:
             for e in adj.get(nid, []):
@@ -457,7 +492,7 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
                     if ep not in visited_nodes and len(visited_nodes) < request.max_entities * 3:
                         visited_nodes.add(ep)
                         next_frontier.add(ep)
-        frontier = next_frontier
+        frontier = sorted(next_frontier)
         if not frontier:
             break
 
@@ -491,11 +526,23 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
 
     # 2. Global layer: rank communities by lexical + member overlap + cohesion
     scored_comms: list[tuple[float, dict[str, Any]]] = []
-    for comm in insights["communities"]:
+    communities = []
+    if request.mode != "local":
+        communities, _ = detect_communities(nodes, edges, pagerank)
+    for comm in communities:
+        members = set(comm["entity_ids"])
+        seed_overlap = len(members & local_set)
+        if not overview and not seed_overlap:
+            continue
+        # 先展示本社区中直接命中的实体，再用中心实体补足；概览仍按 PageRank 排序。
+        if not overview:
+            matched = [nid for nid in local_ranked_ids if nid in members][:4]
+            representatives = [{**node_map[nid], "pagerank": pagerank[nid], "degree": len(adj[nid])} for nid in matched]
+            representatives.extend(ent for ent in comm["top_entities"] if ent["id"] not in matched)
+            comm["top_entities"] = representatives[:4]
         member_names = " ".join(e["name"] for e in comm["top_entities"])
         text = f"{comm['label']} {comm['summary']} {member_names}"
         lex_score = _match_score(request.query, q_tokens, text)
-        seed_overlap = sum(1 for eid in comm["entity_ids"] if eid in local_set)
         total = round(lex_score + seed_overlap * 1.2 + comm["cohesion"] * 0.5 + min(comm["size"], 20) * 0.05, 4)
         scored_comms.append((total, comm))
     scored_comms.sort(key=lambda item: (-item[0], item[1]["id"]))
@@ -547,6 +594,8 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
 
     # Render concise dual-level Markdown context ready for LLM / dsh chat injection
     md_lines = [f"## 双层图谱检索上下文（模式：{request.mode}）", f"**查询**：{request.query}", ""]
+    if warning:
+        md_lines.extend([warning, ""])
     if request.mode in ("global", "hybrid") and global_communities:
         md_lines.append("### 全局社区主题（Global Layer）")
         for comm in global_communities:
@@ -557,13 +606,13 @@ def compute_dual_retrieve(graph: dict[str, Any], request: DualRetrieveRequest) -
         for triple in local_triples[:16]:
             md_lines.append(f"- `{triple['source_name']}` —[{triple['relation']}]→ `{triple['target_name']}`")
         md_lines.append("")
-    if insights["bridge_entities"]:
-        bridges = "、".join(b["name"] for b in insights["bridge_entities"][:5])
-        md_lines.append(f"### 跨社区桥梁实体\n- {bridges}\n")
+    if request.mode != "global" and not local_triples and local_entities:
+        md_lines.append("命中实体（未找到邻接关系）：" + "、".join(n["name"] for n in local_entities))
 
     return {
         "query": request.query,
         "mode": request.mode,
+        "limited": limited,
         "local_entities": local_entities if request.mode != "global" else [],
         "local_triples": local_triples if request.mode != "global" else [],
         "global_communities": global_communities if request.mode != "local" else [],
@@ -729,14 +778,67 @@ async def get_insights(kb_id: str) -> dict[str, Any]:
     """读取知识库当前可见图谱投影并输出社区、枢纽、桥梁与健康度诊断。"""
     async with pg_manager.get_async_session_context() as session:
         graph = await frames_repo.projection(session, kb_id)
-    return compute_graph_insights(graph)
+    return await asyncio.to_thread(compute_graph_insights, graph)
 
 
-async def dual_retrieve(kb_id: str, request: DualRetrieveRequest) -> dict[str, Any]:
-    """基于知识库当前可见图谱投影执行 Local + Global RRF 双层检索。"""
+async def dual_retrieve(kb_id: str, request: DualRetrieveRequest, *, uid: str | None = None) -> dict[str, Any]:
+    """按历史帧或当前可见图谱查询，显式启用文档召回时复用问答检索器。"""
+    if request.as_of is not None:
+        async with pg_manager.get_async_session_context() as session:
+            if not uid:
+                raise StateConflictError("历史查询缺少当前用户身份")
+            await research_repo.access(session, kb_id, uid)
+            snapshot = await frames_repo.at_time(session, kb_id, request.as_of)
+        result = await asyncio.to_thread(compute_dual_retrieve, snapshot.pop("graph"), request)
+        stamp = utc_isoformat(snapshot["captured_at"])
+        result["fused_context_markdown"] = (
+            f"> 历史快照 #{snapshot['id']} · {stamp}，不代表当前事实。\n\n" + result["fused_context_markdown"]
+        )
+        return {**result, "snapshot": snapshot, "evidence": []}
+
+    hits = []
+    if request.evidence_top_k:
+        from k_graph_saas.modules.knowledge.runtime import knowledge_base
+
+        hits = await knowledge_base.aquery(request.query, kb_id, final_top_k=request.evidence_top_k)
+
     async with pg_manager.get_async_session_context() as session:
-        graph = await frames_repo.projection(session, kb_id)
-    return compute_dual_retrieve(graph, request)
+        # 文档、图和关系出处共用同一读快照；模型等待不占用此连接。
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        evidence = await _document_evidence(session, kb_id, hits) if hits else []
+        chunk_ids = tuple(item["chunk_id"] for item in evidence)
+        graph = await frames_repo.projection(session, kb_id, query=request.query, chunk_ids=chunk_ids)
+        result = await asyncio.to_thread(compute_dual_retrieve, graph, request)
+        local = result["local_triples"]
+        sources = await KnowledgeGraphRepository.retrieval_sources(session, kb_id, [t["id"] for t in local])
+
+    citations = []
+    for index, triple in enumerate(local, 1):
+        source = sources.get(triple["id"])
+        if not source:
+            raise StateConflictError("关系来源不完整，请刷新图谱")
+        triple["source"] = source
+        if index <= 16:
+            citations.append(f"- 第 {index} 条：{source['filename']} · 代次 {source['generation']} · 分块 {source['chunk_id']}")
+    if citations:
+        result["fused_context_markdown"] += "\n\n### 关系出处（按上文顺序）\n" + "\n".join(citations)
+    return {**result, "snapshot": None, "evidence": evidence}
+
+
+async def _document_evidence(session, kb_id: str, hits: list[dict]) -> list[dict]:
+    """保持知识库排序，正文仅取当前文件和代次一致的分块。"""
+    rows = await KnowledgeGraphRepository.retrieval_chunks(session, kb_id, [hit["metadata"]["chunk_id"] for hit in hits])
+    evidence = []
+    for hit in hits:
+        meta = hit["metadata"]
+        row = rows.get(meta["chunk_id"])
+        if row is None or row["file_id"] != meta["file_id"] or row["generation"] != meta["generation"]:
+            continue
+        scores = {
+            key: hit[key] for key in ("score", "hybrid_score", "bm25_score", "graph_score", "fusion_score", "rerank_score") if key in hit
+        }
+        evidence.append({**row, "score_type": hit["score_type"], "scores": scores})
+    return evidence
 
 
 async def get_evolution(

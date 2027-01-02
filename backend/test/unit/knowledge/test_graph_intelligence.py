@@ -170,3 +170,66 @@ def test_temporal_evolution_detects_emerged_retired_and_fact_conflicts():
     assert "relation_mutation" in conflict_kinds
     assert "target_drift" in conflict_kinds
     assert len(evo["timeline"]) == 1
+
+
+@pytest.mark.parametrize("mode", ["local", "global", "hybrid"])
+def test_dual_no_match_does_not_invent_facts_or_bridges(mode):
+    """无命中不以枢纽、无关社区、跨标点拼出的二元词补位。"""
+    graph = _sample_two_community_graph()
+    for query in ("不存在的月球基地", "unrelated-planet", "青，禾", "冷月"):
+        result = compute_dual_retrieve(graph, DualRetrieveRequest(query=query, mode=mode))
+        for field in ("local_entities", "local_triples", "global_communities", "fused_entities"):
+            assert result[field] == []
+        assert "青禾牧场" not in result["fused_context_markdown"]
+        assert "未命中" in result["fused_context_markdown"]
+
+
+def test_dual_searches_all_communities_and_keeps_exact_match():
+    """不能使用概览的前 24 个社区或让同前缀编号压掉精确实体。"""
+    graph = {"nodes": [{"id": str(i), "name": f"站点{i:04}"} for i in range(500)], "edges": [], "limited": True}
+    result = compute_dual_retrieve(graph, DualRetrieveRequest(query="站点0499", max_entities=1))
+    assert result["local_entities"][0]["id"] == "499"
+    assert result["fused_entities"][0]["id"] == "499"
+    assert result["global_communities"][0]["label"] == "站点0499 社区"
+    assert result["limited"] is True
+    assert "截断" in result["fused_context_markdown"]
+
+
+def test_local_hop_budget_starts_at_matched_entity_not_both_ends():
+    """按实体命中时，第一跳的对端不能变成另一个起点。"""
+    graph = {
+        "nodes": [{"id": name, "name": name} for name in ("起点", "中间", "终点")],
+        "edges": [{"id": "ab", "source": "起点", "target": "中间"}, {"id": "bc", "source": "中间", "target": "终点"}],
+    }
+    result = compute_dual_retrieve(graph, DualRetrieveRequest(query="起点", mode="local", max_hops=1))
+    assert [item["id"] for item in result["local_triples"]] == ["ab"]
+    assert "终点" not in result["fused_context_markdown"]
+    assert compute_dual_retrieve(graph, DualRetrieveRequest(query="概览"))["global_communities"]
+
+
+def test_exact_entity_match_does_not_hide_a_same_named_relation():
+    """实体名和关系类型同名时，两种命中都进入候选。"""
+    graph = {
+        "nodes": [{"id": name, "name": name} for name in ("投资", "甲方", "乙方")],
+        "edges": [{"id": "ab", "source": "甲方", "target": "乙方", "type": "投资"}],
+    }
+    result = compute_dual_retrieve(graph, DualRetrieveRequest(query="投资", mode="local"))
+    assert {item["id"] for item in result["local_entities"]} >= {"投资", "甲方", "乙方"}
+    assert [item["id"] for item in result["local_triples"]] == ["ab"]
+
+
+@pytest.mark.parametrize("value", ["2026-12-01 11:30:00+08:00", "2026-12-01T11:30:00+08:60", "2026-12-01X11:30:00Z"])
+def test_as_of_requires_rfc3339_timezone(value):
+    """历史截止时间拒绝非 RFC3339 分隔符和无效时区分钟。"""
+    with pytest.raises(ValidationError):
+        DualRetrieveRequest(query="历史", as_of=value)
+
+
+def test_dense_community_preserves_exact_name_outside_pagerank_preview():
+    """精确编号在社区摘要之外时也排在第一，不召回相同前缀的其他起点。"""
+    nodes = [{"id": str(i), "name": f"站点{i:04}"} for i in range(40)]
+    edges = [{"source": "0", "target": str(i)} for i in range(1, 40)]
+    result = compute_dual_retrieve({"nodes": nodes, "edges": edges}, DualRetrieveRequest(query="站点0039", max_hops=1))
+    assert [n["id"] for n in result["local_entities"]] == ["39"]
+    assert result["fused_entities"][0]["id"] == "39"
+    assert [t["target_id"] for t in result["local_triples"]] == ["39"]

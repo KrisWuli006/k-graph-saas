@@ -169,14 +169,25 @@ async def get_graph_insights(
 
 @graph.post("/dual-retrieve")
 async def dual_retrieve_graph(
+    request: Request,
     response: Response,
     body: graph_intelligence.DualRetrieveRequest,
     kb_id: str = Query(..., min_length=1, max_length=80),
     current_user: User = Depends(_graph_reader),
+    db: AsyncSession = Depends(get_db),
 ):
-    """执行 Local 实体邻域 + Global 社区主题的 RRF 双层图谱检索。"""
+    """检索当前图谱或历史快照；显式使用文档检索后重新验证身份和权限。"""
     response.headers["Cache-Control"] = "no-store"
-    return await graph_intelligence.dual_retrieve(kb_id, body)
+    uid = current_user.uid
+    await db.close()
+    result = await graph_intelligence.dual_retrieve(kb_id, body, uid=uid)
+    if body.evidence_top_k:
+        latest = await get_current_user(request, request.headers.get("authorization"), db)
+        reader = await get_admin_user(await get_required_user(latest))
+        if reader.uid != uid:
+            raise HTTPException(status_code=403, detail="当前用户已变化")
+        await _graph_reader(kb_id, reader)
+    return result
 
 
 @graph.get("/labels")

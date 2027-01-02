@@ -84,6 +84,28 @@
 
 Web 图谱接口以 `kb_id` 指定知识库：`GET /api/graph/evidence` 用返回的 `next_cursor` 作为下一页 `cursor` 获取出处，`POST /api/graph/path-report` 下载证据，`POST /api/graph/explain` 请求分步讲解。两项 POST 接收有序的 `steps`（每步含 `triple_id`、`chunk_id` 和可选的 `reverse`）以及可选的 `file_id`。接口字段和权限以部署实例的 Swagger 页面为准。
 
+### 双层检索与历史截止时间
+
+`POST /api/graph/dual-retrieve?kb_id=<id>` 返回 Local 实体关系、Global 社区主题、RRF 融合实体和关系出处。默认只读当前 PostgreSQL 图谱投影，不自动调用模型。
+
+```json
+{
+  "query": "潮汐索引",
+  "mode": "hybrid",
+  "max_entities": 12,
+  "max_communities": 5,
+  "max_hops": 2,
+  "evidence_top_k": 4
+}
+```
+
+- 不传 `evidence_top_k` 或填 `0` 时，只查图谱。`1–20` 表示同时取回至多这么多条文档候选。文档检索沿用该库的向量、BM25 或混合模式；开启图增强时还尝试实体和关系向量检索、Neo4j 图扩散及排名融合。嵌入和重排可能调用配置的外部模型。检索失败不等同于无匹配。
+- `evidence[]` 只返回仍属于当前文件和代次的候选，含排序分数与最多 600 字符的索引摘录。即使尚未构图，也可以有文档候选。候选分块不证明实体间存在关系。核对关系要看 `local_triples[].source`，它给出该关系的一处当前可见提及、文件名、分块 ID、代次、可用的行号和最多 1,200 字符的索引摘录。
+- `limited=true` 表示候选图超过 500 个节点或 1,000 条内部关系的上限。结果另外受跳数和返回数量限制，不保证覆盖全库。查具体实体时用完整名称；看全图概况可单独查询“概览”。没有命中时不会用热门节点代替。
+- 只查历史时，发送 `{"query":"潮汐索引","as_of":"2026-12-01T11:30:00+08:00"}`。需要带时区的 ISO 时间。返回 `snapshot` 中标明的、截止时刻之前（含当时）最近保存的一帧。早于首帧返回 404；与正数 `evidence_top_k` 同用返回 422。
+
+历史快照只记录当时保存的图结构，不能证明关系何时生效或失效。历史结果不附当前关系出处或实时文档。需要旧版原文时，在专题研究时间轴单独核对保留的网页版本。
+
 ## 源码和测试
 
 - [知识库路由](https://github.com/KrisWuli006/k-graph-saas/blob/main/backend/k_graph_saas/api/routers/knowledge/management.py)

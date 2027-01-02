@@ -5,7 +5,7 @@ Run **k-graph-saas** as the multi-tenant knowledge graph and topic-research back
 ## Architecture
 
 - **Host Plugin (`lib/index.js`)**:
-  - Registers 13 native `dsh` Agent tools on `ctx.tools` for hybrid KB search, Neo4j subgraphs, 1–8 hop shortest-path evidence chains, GraphRAG community/health insights, LightRAG dual-level RRF retrieval, Graphiti temporal conflict radar, web research topics, revision diffs, cited team reports, and 3D graph frames.
+  - Registers 13 native `dsh` Agent tools on `ctx.tools` for hybrid KB search, Neo4j subgraphs, 1–8 hop shortest-path evidence chains, GraphRAG community/health insights, dual-level RRF retrieval with sources for local triples, historical `as_of` snapshots, Graphiti temporal conflict radar, web research topics, revision diffs, cited team reports, and 3D graph frames.
   - Mounts an authenticated `/api/kgraph` BFF proxy on `ctx.webServer` (`auth: 'required'`) with strict upstream path allowlisting and host-side secret storage (`$DSH_HOME/k-graph-saas.json`, mode `0600`); raw API keys and JWTs are never returned to the browser.
 - **Client UI Plugin (`lib/client.js`)**:
   - Contributes a global left-sidebar **Knowledge Graph** panel (`sidebar.panellist` + `main`).
@@ -27,6 +27,8 @@ npx @deepseek-ai/dsh web
 ## Standard MCP Server (Agno / OpenClaw / Hermes-Agent / Pi / Claude Code / Cursor)
 
 The same package builds a zero-dependency MCP (JSON-RPC 2.0 over stdio) server at `lib/mcp.js` (bin: `k-graph-saas-mcp`), reusing the exact 13 knowledge graph and research tools plus credential store without duplicating tool definitions:
+
+**Source version 0.2.0**: use the matching backend and `node packages/dsh-plugin/lib/mcp.js` from the repository root. For `kgraph_dual_retrieve`, request up to 20 live document candidates with `evidence_top_k` (default 0; may call configured models), or search a saved snapshot with `as_of` (e.g. `2026-12-01T03:30:00Z`). Historical results describe saved topology, not a fact validity interval. The 0.1.0 image below does not forward these arguments. [Local GitNexus example](../../examples/code-evidence/README.md).
 
 **Run MCP with Docker** (Linux amd64 / arm64). This starts only the stdio server, not the knowledge base backend. Pass `KGRAPH_API_KEY` and a container-reachable `KGRAPH_API_URL` through the client environment. On Docker Desktop, use `http://host.docker.internal:5050` for an API running on your host.
 

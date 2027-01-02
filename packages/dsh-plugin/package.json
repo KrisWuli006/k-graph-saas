@@ -1,6 +1,6 @@
 {
   "name": "@k-graph-saas/dsh-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Harness (dsh) Host + Web/Desktop UI plugin for k-graph-saas: knowledge graph 2D/3D explorer, path evidence analyzer, web research monitor, timeline diff, and live intelligence dashboard.",
   "license": "MIT",
   "type": "module",
